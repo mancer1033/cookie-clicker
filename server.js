@@ -56,6 +56,15 @@ wss.on('connection', ws => {
       }
       if (JSON.stringify(next).length > 4096) return;
       me.p = next; schedule(room);
+    } else if (m.t === 'close' && ws.room) {   // создатель удаляет лобби: выкидываем всех и стираем комнату
+      const name = ws.room, room = rooms.get(name);
+      if (room && room.hostId === ws.id) {
+        for (const [id, v] of room.peers) {
+          if (id !== ws.id && v.ws.readyState === 1) v.ws.send(JSON.stringify({ t: 'closed' }));
+          v.ws.room = null;
+        }
+        rooms.delete(name);
+      }
     }                                           // t:'ping' — просто держит сервер «живым»
   });
   ws.on('close', () => { clearInterval(refill); leave(ws); });

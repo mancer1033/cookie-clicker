@@ -44,6 +44,10 @@ input[type=range]{width:100%}label{display:flex;gap:8px;align-items:center;margi
 #ttl span{display:inline-block;animation:wave 1.6s ease-in-out infinite;animation-delay:calc(var(--i)*.08s)}
 @keyframes wave{40%{transform:translateY(-10px) rotate(-4deg)}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+*{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+img{-webkit-user-drag:none;user-drag:none;pointer-events:none}
+#md{position:fixed;inset:0;background:#000b;display:flex;align-items:center;justify-content:center;z-index:20;padding:20px}
+#md .card{animation:pop .35s cubic-bezier(.2,1.4,.4,1) both}#md button{width:100%}#md p{margin:0 0 6px}
 </style></head><body>
 <div id="bg"></div><main id="menu" class="scr"><img class="logo" id="lg" alt=""><h1 id="ttl">Печенье-кликер</h1>
 <p class="mut">Мини-игра на 3–10 игроков. Зайти можно только по ссылке-приглашению.</p>
@@ -56,9 +60,11 @@ input[type=range]{width:100%}label{display:flex;gap:8px;align-items:center;margi
 <section id="game" class="hidden"><canvas id="cv"></canvas>
 <div id="hud"><div id="tm"></div><div id="pr"><i></i></div><div id="cn"></div><div id="msg"></div></div>
 <button id="clk">КЛИК!</button></section>
+<div id="md" class="hidden"><div class="card"><h2>Ошибка</h2><p id="mdt"></p><div class="btns"><button data-a="ok">ОК</button></div></div></div>
 <div id="toast"></div>
 <script>
 (()=>{
+for(const ev of['dragstart','selectstart','contextmenu'])addEventListener(ev,e=>e.preventDefault());
 const $=s=>document.querySelector(s),R=n=>Math.floor(Math.random()*n);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const st={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
@@ -96,26 +102,29 @@ function connectRoom(){return new Promise((resolve,reject)=>{
   onPeers:f=>{subs.push(f)},
   presence:patch=>{mine={...mine};for(const k in patch){if(patch[k]===null)delete mine[k];else mine[k]=patch[k]}
    if(me&&!srv.some(x=>x[0]===me))srv.push([me,mine]);rebuild();notify();send({t:'pres',patch});return Promise.resolve()},
-  leave:()=>{clearInterval(ka);ws.close();return Promise.resolve()}};
+  leave:()=>{clearInterval(ka);ws.close();return Promise.resolve()},
+  close:()=>{send({t:'close'});setTimeout(()=>{clearInterval(ka);ws.close()},300);return Promise.resolve()}};
  ws.onopen=()=>resolve({join:name=>new Promise((ok,no)=>{joinCb={ok,no};send({t:'join',room:name})})});
  ws.onerror=()=>reject(new Error('ws'));
  ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}
   if(m.t==='err'){if(joinCb)joinCb.no(new Error('full'));joinCb=null;return}
+  if(m.t==='closed'){if(Rm&&Room===Rm)end('Лобби было удалено создателем');return}
   if(m.t!=='peers')return;me=m.me;srv=m.peers;rebuild();
   if(joinCb){joinCb.ok(Room);joinCb=null;ka=setInterval(()=>send({t:'ping'}),20000)}notify()};
  ws.onclose=()=>{clearInterval(ka);if(Rm&&Room===Rm)end('Соединение с сервером потеряно')};
 })}
 async function enter(i,h,c){
- id=i;const r=await connectRoom().catch(()=>null);if(!r){id=null;toast('Не удалось подключиться к серверу');return show('menu')}
+ id=i;const r=await connectRoom().catch(()=>null);if(!r){id=null;modal('Не удалось подключиться к серверу');return show('menu')}
  host=h;if(c)cfg=c;seen=false;ep=0;lastPh='';
- try{Rm=await r.join('l'+i)}catch(e){id=null;toast('Не удалось войти в лобби');return show('menu')}
+ try{Rm=await r.join('l'+i)}catch(e){id=null;modal('Не удалось войти в лобби. Возможно, оно переполнено');return show('menu')}
  Rm.onPeers(tick);
  Rm.presence(host?{host:1,nick,acc:[],rej:[],ph:'lobby',ep:0,req:cfg.req?1:0,max:cfg.max}:{nick,clicks:0,done:null});
  show('lobby');render();
 }
-function leave(keepHash){if(Rm){if(host)Rm.presence({closed:1});const r=Rm;setTimeout(()=>r.leave(),host?500:0)}
+function leave(keepHash){if(Rm){const r=Rm;host?r.close():r.leave()}
  Rm=null;id=null;G=null;timers.forEach(clearTimeout);timers=[];clearTimeout(missT);missT=0;if(!keepHash)history.replaceState(null,'',location.pathname+location.search);show('menu')}
-function end(m){leave();toast(m)}
+const modal=m=>{$('#mdt').textContent=m;$('#md').classList.remove('hidden')};
+function end(m){leave();modal(m)}
 
 // ---- логика хоста ----
 function hostLogic(ps,H){
@@ -134,9 +143,9 @@ function finish(){const ps=peers(),H=hostP(ps).presence;if(H.ph!=='game')return;
 // ---- общий тик ----
 function tick(){
  if(!Rm)return;const ps=peers(),hp=hostP(ps),H=hp&&hp.presence;
- if(H){seen=true;clearTimeout(missT);missT=0;if(H.closed&&!host)return end('Хост удалил лобби');
+ if(H){seen=true;clearTimeout(missT);missT=0;if(H.closed&&!host)return end('Лобби было удалено создателем');
   if(host)hostLogic(ps,H);phase(H,ps)}
- else if(!host&&!missT)missT=setTimeout(()=>{missT=0;if(Rm&&!hostP(peers()))end(seen?'Хост вышел, лобби закрыто':'Лобби не найдено или уже закрыто')},seen?2500:6000);
+ else if(!host&&!missT)missT=setTimeout(()=>{missT=0;if(Rm&&!hostP(peers()))end(seen?'Создатель вышел из игры, лобби закрыто':'Лобби не найдено или уже закрыто')},seen?2500:6000);
  render()}
 function phase(H,ps){
  if(H.ph===lastPh)return;const prev=lastPh;lastPh=H.ph;
@@ -166,6 +175,7 @@ function render(){
  L.innerHTML=h+'</div></div>'}
 setInterval(()=>{const e=$('#cdnum');if(e)e.textContent=Math.max(1,Math.ceil(3-(performance.now()-cdT0)/1000))},150);
 const act={
+ ok:()=>$('#md').classList.add('hidden'),
  tab:p=>{tab=p;render()},leave:()=>leave(),del:()=>leave(),start,
  copy:()=>{const u=location.href;(navigator.clipboard?navigator.clipboard.writeText(u):Promise.reject()).then(()=>toast('Ссылка скопирована'),()=>toast(u))},
  acc:p=>{const ps=peers(),H=hostP(ps).presence;if(H.acc.length+1>=H.max)return toast('Лобби заполнено');Rm.presence({acc:[...H.acc,p]})},
