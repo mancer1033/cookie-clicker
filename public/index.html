@@ -87,27 +87,30 @@ const setMt=()=>{$('#mt').textContent=muted?'🔇':'🔊';BGM.muted=muted};setMt
 $('#mt').onclick=()=>{muted=!muted;st.set('mute',muted?'1':'0');setMt()};
 document.addEventListener('pointerdown',()=>{if(G&&G.mT===2)G.mT=0});
 let Rm=null,id=null,host=false,cfg={max:6,req:false},scr='menu',tab='p',G=null,ep=0,seen=false,missT=0,cdT0=0,lastPh='',timers=[],fin=0,lastLoser='';
-const INTRO=5000,PLAY=20000;
+const INTRO=5000,PLAY=19050;          // PLAY = момент стона в песне (19.05 с); то же число в server.js
 const show=n=>{scr=n;for(const s of['menu','create','lobby','game'])$('#'+s).classList.toggle('hidden',s!==n)};
 const toast=t=>{const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',3500)};
 const T=(f,ms)=>timers.push(setTimeout(f,ms));
 const hash=s=>{let h=0;for(const c of s)h=(h*31+c.charCodeAt(0))>>>0;return h};
 const target=(seed,peer)=>100+hash(seed+peer)%151;
 const peers=()=>Rm.peers(),hostP=ps=>ps.find(p=>p.presence.host);
-function members(H,ps){return ps.filter(p=>p.presence.host||(H.acc||[]).includes(p.peer)).sort((a,b)=>a.peer<b.peer?-1:1).map(p=>({peer:p.peer,nick:p.presence.nick||'?',clicks:p.presence.clicks||0,done:p.presence.done==null?null:p.presence.done,isMe:p.isMe&&p.sameTab,host:!!p.presence.host}))}
+function members(H,ps){return ps.filter(p=>p.presence.host||(H.acc||[]).includes(p.peer)).sort((a,b)=>a.peer<b.peer?-1:1).map(p=>({peer:p.peer,nick:p.presence.nick||'?',clicks:p.presence.clicks||0,done:p.presence.done==null?null:p.presence.done,isMe:p.isMe&&p.sameTab,host:!!p.presence.host,dq:!!p.presence.dq}))}
 
 // ---- меню ----
 $('#mk').onclick=()=>show('create');$('#cb').onclick=()=>show('menu');
 $('#mx').oninput=e=>$('#mxv').textContent=e.target.value;
 $('#ok').onclick=()=>{const i=Math.random().toString(36).slice(2,10).replace(/[^a-z0-9]/g,'x');cfg={max:+$('#mx').value,req:$('#rq').checked};st.set('h_'+i,JSON.stringify(cfg));location.hash=i;enter(i,true)};
 addEventListener('hashchange',()=>{const i=location.hash.slice(1);if(i&&i!==id){leave(true);boot()}});
-function boot(){const i=location.hash.slice(1);if(!i)return show('menu');const h=st.get('h_'+i);enter(i,!!h,h&&JSON.parse(h))}
+function boot(){let i=location.hash.slice(1),auto=0;
+ if(!i){i=st.get('cur');if(!i||!/^[a-z0-9]{1,16}$/.test(i))return show('menu');auto=1}   // зашёл без ссылки: пробуем вернуть в прежнее лобби
+ const h=st.get('h_'+i);enter(i,!!h,h&&JSON.parse(h),auto)}
 
 // ---- сеть: WebSocket-обёртка с тем же интерфейсом, что и room ----
 function connectRoom(){return new Promise((resolve,reject)=>{
  const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host);
  let me=null,srv=[],mine={},list=[],subs=[],queued=0,joinCb=null,ka=0;
- const rebuild=()=>{list=srv.map(([peer,p])=>({peer,presence:peer===me?mine:p,isMe:peer===me,sameTab:peer===me}))};
+ const own=p=>{const o={...mine};for(const k of['clicks','done','dq','ph','loser','loserNick']){if(k in p)o[k]=p[k];else delete o[k]}return o};   // клики, фазы и итог задаёт только сервер
+ const rebuild=()=>{list=srv.map(([peer,p])=>({peer,presence:peer===me?own(p):p,isMe:peer===me,sameTab:peer===me}))};
  const notify=()=>{if(queued)return;queued=1;setTimeout(()=>{queued=0;subs.forEach(f=>f())},0)};
  const send=o=>ws.readyState===1&&ws.send(JSON.stringify(o));
  const Room={
@@ -115,6 +118,7 @@ function connectRoom(){return new Promise((resolve,reject)=>{
   onPeers:f=>{subs.push(f)},
   presence:patch=>{mine={...mine};for(const k in patch){if(patch[k]===null)delete mine[k];else mine[k]=patch[k]}
    if(me&&!srv.some(x=>x[0]===me))srv.push([me,mine]);rebuild();notify();send({t:'pres',patch});return Promise.resolve()},
+  click:d=>send({t:'click',...d}),
   leave:()=>{clearInterval(ka);send({t:'bye'});ws.close();return Promise.resolve()},
   close:()=>{send({t:'close'});setTimeout(()=>{clearInterval(ka);ws.close()},300);return Promise.resolve()}};
  ws.onopen=()=>resolve({join:(name,create)=>new Promise((ok,no)=>{joinCb={ok,no,n:0,name,create};send({t:'join',room:name,create:!!create,uid})})});
@@ -127,15 +131,16 @@ function connectRoom(){return new Promise((resolve,reject)=>{
   if(joinCb){const e=srv.find(x=>x[0]===me);mine=e?{...e[1]}:{};rebuild();joinCb.ok(Room);joinCb=null;ka=setInterval(()=>send({t:'ping'}),20000)}notify()};
  ws.onclose=()=>{clearInterval(ka);if(Rm&&Room===Rm)end('Соединение с сервером потеряно')};
 })}
-async function enter(i,h,c){
+async function enter(i,h,c,auto){
  id=i;const r=await connectRoom().catch(()=>null);if(!r){id=null;modal('Не удалось подключиться к серверу');return show('menu')}
  host=h;if(c)cfg=c;seen=false;ep=0;lastPh='';
- try{Rm=await r.join('l'+i,host)}catch(e){id=null;if(e.message==='gone')try{localStorage.removeItem('h_'+i)}catch(x){}modal(e.message==='banned'?'Вы отсутствовали больше 10 секунд, поэтому вернуться в это лобби нельзя':e.message==='dup'?'Вы уже в этом лобби: оно открыто в другой вкладке':e.message==='full'?'Лобби переполнено':'Лобби не найдено или было удалено');history.replaceState(null,'',location.pathname+location.search);return show('menu')}
+ try{Rm=await r.join('l'+i,host)}catch(e){id=null;if(e.message!=='dup')st.set('cur','');if(e.message==='gone')try{localStorage.removeItem('h_'+i)}catch(x){}if(!auto||e.message==='banned')modal(e.message==='banned'?'Вы отсутствовали больше 10 секунд, поэтому вернуться в это лобби нельзя':e.message==='dup'?'Вы уже в этом лобби: оно открыто в другой вкладке':e.message==='full'?'Лобби переполнено':'Лобби не найдено или было удалено');history.replaceState(null,'',location.pathname+location.search);return show('menu')}
  Rm.onPeers(tick);
  if(!Rm.peers().find(p=>p.isMe).presence.nick)Rm.presence(host?{host:1,nick,acc:[],rej:[],ph:'lobby',ep:0,req:cfg.req?1:0,max:cfg.max}:{nick,clicks:0,done:null});
+ st.set('cur',i);if(auto)history.replaceState(null,'',location.pathname+location.search+'#'+i);
  show('lobby');render();
 }
-function leave(keepHash){stopMusic();if(Rm){const r=Rm;if(host&&id)try{localStorage.removeItem('h_'+id)}catch(e){}host?r.close():r.leave()}
+function leave(keepHash){stopMusic();st.set('cur','');if(Rm){const r=Rm;if(host&&id)try{localStorage.removeItem('h_'+id)}catch(e){}host?r.close():r.leave()}
  Rm=null;id=null;G=null;timers.forEach(clearTimeout);timers=[];clearTimeout(missT);missT=0;if(!keepHash)history.replaceState(null,'',location.pathname+location.search);show('menu')}
 const modal=m=>{$('#mdt').textContent=m;$('#md').classList.remove('hidden')};
 function end(m){leave();modal(m)}
@@ -145,14 +150,9 @@ function hostLogic(ps,H){
  let acc=H.acc.filter(a=>ps.some(p=>p.peer===a)),rej=H.rej.filter(a=>ps.some(p=>p.peer===a));
  if(H.ph==='lobby'&&!cfg.req)for(const p of ps){if(p.presence.host||!p.presence.nick||acc.includes(p.peer)||rej.includes(p.peer))continue;(acc.length+1<cfg.max?acc:rej).push(p.peer)}
  if(JSON.stringify(acc)!==JSON.stringify(H.acc)||JSON.stringify(rej)!==JSON.stringify(H.rej))Rm.presence({acc,rej});
- if(H.ph==='game'&&!fin){const m=members(H,ps);if(m.length&&m.every(x=>x.done!=null)){fin=1;T(finish,900)}}
 }
 function start(){const ps=peers(),H=hostP(ps).presence;if(members(H,ps).length<3||H.ph!=='lobby')return;ep++;fin=0;Rm.presence({ph:'cd',ep});
- T(()=>{Rm.presence({ph:'game',ep,seed:R(1e6),clicks:0,done:null});T(finish,INTRO+PLAY+900)},3000)}
-function finish(){const ps=peers(),H=hostP(ps).presence;if(H.ph!=='game')return;fin=1;
- const m=members(H,ps),seed=H.seed,un=m.filter(x=>x.done==null);let l;
- if(un.length)l=un.reduce((a,b)=>b.clicks<a.clicks?b:a);else l=m.reduce((a,b)=>b.done>a.done?b:a);
- Rm.presence({ph:'res',loser:l.peer,loserNick:l.nick});T(()=>Rm.presence({ph:'lobby',loser:null,clicks:0,done:null}),12000)}
+ T(()=>Rm.presence({ph:'game',ep,seed:R(1e6),tgt:100+R(151)}),3000)}
 
 // ---- общий тик ----
 function tick(){
@@ -166,7 +166,7 @@ function phase(H,ps){
  const inL=members(H,ps).some(m=>m.isMe);
  if(H.ph==='cd')cdT0=performance.now();
  if(H.ph==='game'&&inL&&prev)startGame(H,ps);
- if(H.ph==='res'&&G){G.res=performance.now();G.loser=H.loser;lastLoser=H.loserNick}
+ if(H.ph==='res'&&G){G.res=performance.now();G.nat=G.res-G.t0>=INTRO+PLAY-150;G.loser=H.loser;lastLoser=H.loserNick}
  if(H.ph==='lobby'&&prev){G=null;stopMusic();show('lobby');Rm.presence({clicks:0,done:null});if(lastLoser)toast('Печенье съел: '+lastLoser)}}
 
 // ---- лобби ----
@@ -201,22 +201,30 @@ const cv=$('#cv'),cx=cv.getContext('2d');let W=0,Hh=0;
 function size(){const d=devicePixelRatio||1;W=innerWidth;Hh=innerHeight;cv.width=W*d;cv.height=Hh*d;cx.setTransform(d,0,0,d,0,0)}
 addEventListener('resize',size);
 function startGame(H,ps){const me=ps.find(p=>p.isMe&&p.sameTab);
- stopMusic();$('#lb').classList.add('hidden');G={t0:performance.now(),clicks:0,done:null,arm:{},last:{},hand:{},shake:0,res:0,loser:null,seed:H.seed,peer:me.peer,tgt:target(H.seed,me.peer),lv:0,ck:[0,0],ckI:0,ckc:Object.assign(document.createElement('canvas'),{width:256,height:256})};
+ stopMusic();$('#lb').classList.add('hidden');G={t0:performance.now(),clicks:0,done:null,arm:{},last:{},hand:{},shake:0,res:0,loser:null,seed:H.seed,peer:me.peer,tgt:H.tgt||175,lv:0,ck:[0,0],ckI:0,ckc:Object.assign(document.createElement('canvas'),{width:256,height:256})};
  Rm.presence({clicks:0,done:null});show('game');size();$('#msg').textContent='';requestAnimationFrame(loop)}
 function loop(){if(!G||scr!=='game')return;try{frame()}catch(e){}requestAnimationFrame(loop)}
-function click(){if(!G||!G.play)return;G.clicks++;G.shake=1;const p={clicks:G.clicks};
- if(G.clicks>=G.tgt){G.done=Math.round(performance.now()-G.t0-INTRO);p.done=G.done}Rm.presence(p)}
-$('#clk').addEventListener('pointerdown',e=>{e.preventDefault();click()});
-addEventListener('keydown',e=>{if(e.code==='Space'&&!e.repeat){e.preventDefault();click()}});
+const FINE=(()=>{let a=performance.now(),m=1e9;for(let i=0;i<30000;i++){const b=performance.now();if(b>a){m=Math.min(m,b-a);a=b}}return m<=2})();
+function click(ts){if(!G||!G.play||G.dq)return;G.clicks=Math.min(G.clicks+1,G.tgt);G.shake=1;G.lastClick=performance.now();
+ Rm.click(FINE?{ts,hp:G.hold}:{});G.hold=undefined}
+const dn={};
+$('#clk').addEventListener('pointerdown',e=>{e.preventDefault();if(!e.isTrusted)return;dn[e.pointerId]=e.timeStamp;click(e.timeStamp)});
+addEventListener('pointerup',e=>{if(dn[e.pointerId]!=null){if(G)G.hold=Math.round((e.timeStamp-dn[e.pointerId])*10)/10;delete dn[e.pointerId]}});
+addEventListener('pointercancel',e=>{delete dn[e.pointerId]});
+let kd=0;
+addEventListener('keydown',e=>{if(e.code==='Space'&&!e.repeat){e.preventDefault();if(!e.isTrusted)return;kd=e.timeStamp;click(e.timeStamp)}});
+addEventListener('keyup',e=>{if(e.code==='Space'&&kd&&G){G.hold=Math.round((e.timeStamp-kd)*10)/10;kd=0}});
 const rr=(x,y,w,h,r=0)=>{cx.beginPath();cx.roundRect(x,y,w,h,r);cx.fill()};
 const dot=(x,y,r)=>{cx.beginPath();cx.arc(x,y,Math.max(.5,r),0,7);cx.fill()};
 const ease=t=>1-Math.pow(1-Math.min(1,Math.max(0,t)),3);
 function frame(){
  const now=performance.now(),el=now-G.t0,ps=peers(),hp=hostP(ps);if(!hp)return;
  const mem=members(hp.presence,ps),n=mem.length,k=mem.findIndex(m=>m.isMe);if(k<0)return;
- G.play=el>=INTRO&&el<INTRO+PLAY&&!G.res&&G.done==null;
+ const my=mem[k];G.dq=my.dq;if(my.done!=null&&G.done==null)G.done=my.done;     // сколько кликов и кто закончил, решает сервер
+ if(my.clicks>G.clicks)G.clicks=my.clicks;else if(G.clicks>my.clicks&&now-(G.lastClick||0)>700)G.clicks=my.clicks;
+ G.play=el>=INTRO&&el<INTRO+PLAY&&!G.res&&G.done==null&&!G.dq&&G.clicks<G.tgt;
  if(el>=INTRO&&!G.res&&!G.mT){G.mT=1;try{BGM.currentTime=Math.max(0,(el-INTRO)/1000)}catch(e){}BGM.play().catch(()=>{G.mT=2})}
- if(G.res&&!BGM.paused){BGM.volume=Math.max(0,.85-(now-G.res)/1200);if(!BGM.volume)BGM.pause()}
+ if(G.res&&!BGM.paused&&!G.nat){BGM.volume=Math.max(0,.85-(now-G.res)/1200);if(!BGM.volume)BGM.pause()}
  for(const m of mem){if(m.clicks>(G.last[m.peer]||0))G.arm[m.peer]=now;G.last[m.peer]=m.clicks}
  const f=W*.42,hz=Hh*.42,camH=1.55,Rr=2.6,camZ=-Rr-.35;
  const L5=!G.res&&el>=INTRO+PLAY-5000&&el<INTRO+PLAY?(el-INTRO-PLAY+5000)/5000:0;
@@ -263,10 +271,10 @@ function frame(){
  $('#cn').textContent=`${G.clicks} / ${G.tgt}`;$('#pr i').style.width=Math.min(100,G.clicks/G.tgt*100)+'%';
  $('#clk').style.visibility=G.play?'visible':'hidden';
  if(G.res)$('#msg').textContent=G.loser===G.peer?'Ты проиграл — ешь печенье! 🍪':'Победа! Печенье съедает '+(mem.find(m=>m.peer===G.loser)||{nick:'…'}).nick;
- else if(G.done!=null)$('#msg').textContent='Цель выполнена! Ждём остальных…';
+ else if(G.dq)$('#msg').textContent='🚫 Античит: обнаружен автокликер. Для тебя раунд закончен';else if(G.done!=null)$('#msg').textContent='Цель выполнена! Ждём остальных…';
  if(G.res&&!G.board){G.board=1;const md=['🥇','🥈','🥉'];
-  const rows=mem.map(m=>({...m,tg:target(G.seed,m.peer)})).sort((a,b)=>b.clicks-a.clicks||(a.done??1e9)-(b.done??1e9));
-  $('#lb').innerHTML='<h3>🏆 Таблица лидеров</h3>'+rows.map((m,i)=>`<div class="lr${m.peer===G.loser?' lose':''}${m.isMe?' me':''}" style="animation-delay:${.6+i*.15}s"><b>${md[i]||i+1}</b><span>${esc(m.nick)}${m.peer===G.loser?' 🍪':''}</span><em>${m.clicks}<small>/${m.tg}${m.done!=null?' ✓ '+(m.done/1000).toFixed(1)+'с':''}</small></em></div>`).join('');
+  const rows=mem.map(m=>({...m,tg:G.tgt})).sort((a,b)=>(a.dq-b.dq)||b.clicks-a.clicks||(a.done??1e9)-(b.done??1e9));
+  $('#lb').innerHTML='<h3>🏆 Таблица лидеров</h3>'+rows.map((m,i)=>`<div class="lr${m.peer===G.loser?' lose':''}${m.isMe?' me':''}" style="animation-delay:${.6+i*.15}s"><b>${md[i]||i+1}</b><span>${esc(m.nick)}${m.peer===G.loser?' 🍪':''}${m.dq?' 🚫':''}</span><em>${m.clicks}<small>/${m.tg}${m.done!=null?' ✓ '+(m.done/1000).toFixed(1)+'с':''}</small></em></div>`).join('');
   $('#lb').classList.remove('hidden')}}
 boot();
 })();

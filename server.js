@@ -7,7 +7,7 @@ const PORT = Number(process.env.PORT) || 10000;
 const HOST = '0.0.0.0';
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const RECONNECT_GRACE_MS = 10000;
+const RECONNECT_GRACE_MS = Number(process.env.GRACE_MS) || 10000;   // сколько держим место за закрывшим вкладку
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -24,6 +24,117 @@ const MIME_TYPES = {
 };
 
 const rooms = new Map();
+const dead = new Set();                         // удалённые лобби: по их ссылкам войти нельзя
+const bury = n => { dead.add(n); if (dead.size > 20000) dead.delete(dead.values().next().value); };
+const allClients = new Set();
+
+// ================= СЕРВЕР РАУНДА И АНТИКЛИКЕР =================
+// Клики считает сервер, а не клиент: накрутить число через консоль или WebSocket нельзя.
+// Сервер же решает, когда раунд закончился, и кто проиграл. ANTICHEAT=off отключает только проверки на автокликер.
+const AC = process.env.ANTICHEAT !== 'off';
+const INTRO = 5000;                              // отсчёт перед раундом
+const PLAY = 19050;                              // длина раунда = момент стона в песне (19.05 с). Должно совпадать с PLAY в public/index.html
+const END_GRACE = 250;                           // запас на задержку сети
+const RETURN_MS = Number(process.env.ROUND_RETURN_MS) || 12000;   // через сколько всех возвращает в лобби
+const MAX1 = 17, MAX5 = 70, STRIKES = 12;        // максимум кликов за 1 с и за 5 с, сколько нарушений терпим
+const OPEN = ['nick'];                           // что могут менять обычные игроки
+const HOSTF = ['host', 'acc', 'rej', 'ph', 'ep', 'seed', 'tgt', 'closed', 'req', 'max', ...OPEN];   // что может менять создатель
+
+function schedule(room) {                        // рассылка не чаще раза в 40 мс
+  if (room.q) return;
+  room.q = true;
+  setTimeout(() => { room.q = false; if (!room.dead) broadcastPeers(room); }, 40);
+}
+function setP(room, peer, patch) {
+  const cur = { ...(room.presenceByPeer.get(peer) || {}), ...patch };
+  for (const k of Object.keys(patch)) if (patch[k] === null) delete cur[k];
+  room.presenceByPeer.set(peer, cur);
+}
+function stat(room, peer) {
+  let s = room.stats.get(peer);
+  if (!s) room.stats.set(peer, s = { clicks: 0, win: [], iv: [], hp: [], lastTs: null, strikes: 0, dq: false, done: null });
+  return s;
+}
+function resetRound(room) {
+  room.stats.clear();
+  for (const peer of room.presenceByPeer.keys()) setP(room, peer, { clicks: 0, done: null, dq: null });
+}
+function roundMembers(room) {                    // создатель + принятые игроки, которые ещё в лобби
+  const hp = room.uidToPeer.get(room.hostUid), acc = (room.presenceByPeer.get(hp) || {}).acc;
+  return [hp, ...(Array.isArray(acc) ? acc : [])].filter((p, i, a) => p && room.presenceByPeer.has(p) && a.indexOf(p) === i);
+}
+function startRound(room, hostPres) {
+  room.t0 = Date.now();
+  room.tgt = Math.min(300, Math.max(20, Number(hostPres.tgt) || 175));   // одно число кликов для всех
+  room.early = false;
+  clearTimeout(room.endT); clearTimeout(room.retT);
+  resetRound(room);
+  room.endT = setTimeout(() => endRound(room), INTRO + PLAY + END_GRACE);
+}
+function endRound(room) {
+  if (room.dead || room.ph !== 'game') return;
+  clearTimeout(room.endT);
+  const ms = roundMembers(room); if (!ms.length) return;
+  const st = p => stat(room, p), fewest = (a, b) => st(b).clicks < st(a).clicks ? b : a;
+  const dq = ms.filter(p => st(p).dq), un = ms.filter(p => !st(p).dq && st(p).done == null);
+  let l;
+  if (dq.length) l = dq.reduce(fewest);                                   // пойманный на читерстве проигрывает
+  else if (un.length) l = un.reduce(fewest);                              // не успел: меньше всех кликов
+  else l = ms.reduce((a, b) => st(b).done > st(a).done ? b : a);          // успели все: последний закончил
+  const hp = room.uidToPeer.get(room.hostUid);
+  setP(room, hp, { ph: 'res', loser: l, loserNick: (room.presenceByPeer.get(l) || {}).nick || '?' });
+  room.ph = 'res';
+  room.retT = setTimeout(() => {
+    if (room.dead) return;
+    setP(room, hp, { ph: 'lobby', loser: null, loserNick: null });
+    room.ph = 'lobby'; resetRound(room); schedule(room);
+  }, RETURN_MS);
+  schedule(room);
+}
+function sus(s) {                                // признаки автокликера, иначе null
+  if (s.hp.length >= 30 && s.hp.slice(-30).filter(h => h < 8).length >= 26) return 'нереально короткое нажатие кнопки';
+  if (s.iv.length >= 40) {                       // у робота интервалы между кликами почти одинаковые
+    const l = s.iv.slice(-40), med = [...l].sort((a, b) => a - b)[20];
+    // браузеры с грубым таймером (Tor и т.п.) время кликов не присылают, их это не касается
+    if (l.filter(d => Math.abs(d - med) <= 3).length >= 34) return 'слишком ровный ритм';
+  }
+  return null;
+}
+function flag(room, peer, s, why) {
+  s.dq = true; setP(room, peer, { dq: 1 }); schedule(room);
+  console.log('[античит] дисквалифицирован', peer, '-', why);
+}
+function onClick(room, client, m) {
+  const peer = client.peer, s = stat(room, peer), now = Date.now();
+  if (room.ph !== 'game' || s.dq || s.done != null || !roundMembers(room).includes(peer)) return;
+  const el = now - room.t0;
+  if (el < INTRO - 300 || el > INTRO + PLAY + END_GRACE) return;           // только во время раунда
+  s.win = s.win.filter(t => now - t < 5000);
+  if (AC && (s.win.filter(t => now - t < 1000).length >= MAX1 || s.win.length >= MAX5)) {
+    if (++s.strikes >= STRIKES) flag(room, peer, s, 'слишком частые клики');
+    return;                                                                // лишний клик не засчитывается
+  }
+  s.win.push(now); s.clicks++;
+  if (AC) {
+    if (typeof m.ts === 'number') {
+      if (s.lastTs != null) { const d = m.ts - s.lastTs; if (d > 0 && d < 2000) { s.iv.push(d); if (s.iv.length > 60) s.iv.shift(); } }
+      s.lastTs = m.ts;
+    }
+    if (typeof m.hp === 'number' && m.hp >= 0) { s.hp.push(m.hp); if (s.hp.length > 60) s.hp.shift(); }
+    const why = sus(s); if (why) return flag(room, peer, s, why);
+  }
+  if (s.clicks >= room.tgt) { s.done = Math.round(el - INTRO); setP(room, peer, { clicks: s.clicks, done: s.done }); }
+  else setP(room, peer, { clicks: s.clicks });
+  schedule(room);
+  if (!room.early && roundMembers(room).every(p => stat(room, p).dq || stat(room, p).done != null)) {
+    room.early = true; clearTimeout(room.endT);                            // все закончили раньше времени
+    room.endT = setTimeout(() => endRound(room), 900);
+  }
+}
+setInterval(() => {                              // раз в секунду: лимит сообщений и отключение «мёртвых» соединений
+  const now = Date.now();
+  for (const c of allClients) { c.tokens = 60; if (now - c.lastSeen > 60000) { try { c.socket.destroy(); } catch {} } }
+}, 1000);
 
 function encodeWsFrame(opcode, payloadBuf) {
   const len = payloadBuf.length;
@@ -77,6 +188,7 @@ function getOrCreateRoom(name) {
       leftAtByUid: new Map(),
       bannedUids: new Set(),
       cleanupTimer: null,
+      ph: 'lobby', t0: 0, tgt: 175, stats: new Map(), q: false, endT: null, retT: null, dead: false, early: false,
     };
     rooms.set(name, room);
   }
@@ -84,16 +196,15 @@ function getOrCreateRoom(name) {
 }
 
 function broadcastPeers(room) {
-  const list = [];
-  for (const [peer, pres] of room.presenceByPeer.entries()) {
-    list.push([peer, pres]);
-  }
+  const list = JSON.stringify([...room.presenceByPeer.entries()]);          // один раз на всех
   for (const client of room.clients.values()) {
-    sendJson(client, { t: 'peers', me: client.peer, peers: list });
+    if (client.closed || client.socket.destroyed || !client.socket.writable) continue;
+    try { client.socket.write(encodeWsFrame(0x01, Buffer.from(`{"t":"peers","me":${JSON.stringify(client.peer)},"peers":${list}}`, 'utf8'))); } catch {}
   }
 }
 
 function destroyRoom(room, reason) {
+  room.dead = true; clearTimeout(room.endT); clearTimeout(room.retT); bury(room.name);
   if (room.cleanupTimer) {
     clearTimeout(room.cleanupTimer);
     room.cleanupTimer = null;
@@ -164,6 +275,7 @@ function detachClient(client, explicitBye) {
 }
 
 function handleMessage(client, raw) {
+  if (--client.tokens < 0) return;                // защита от флуда
   let msg;
   try {
     msg = JSON.parse(raw);
@@ -178,17 +290,17 @@ function handleMessage(client, raw) {
 
   if (msg.t === 'join') {
     const roomName = typeof msg.room === 'string' ? msg.room.trim() : '';
-    const uid = typeof msg.uid === 'string' && msg.uid ? msg.uid : crypto.randomBytes(6).toString('hex');
+    const uid = typeof msg.uid === 'string' && /^[a-z0-9]{8,40}$/.test(msg.uid) ? msg.uid : crypto.randomBytes(6).toString('hex');
     const create = !!msg.create;
 
-    if (!roomName) {
+    if (!/^[a-z0-9_.-]{1,48}$/.test(roomName)) {
       sendJson(client, { t: 'err', why: 'gone' });
       return;
     }
 
     let room = rooms.get(roomName);
     if (!room) {
-      if (!create) {
+      if (!create || dead.has(roomName)) {
         sendJson(client, { t: 'err', why: 'gone' });
         return;
       }
@@ -254,14 +366,26 @@ function handleMessage(client, raw) {
   }
 
   if (msg.t === 'pres' && client.room && client.peer) {
+    const room = client.room, isHost = client.uid === room.hostUid;
     const patch = msg.patch && typeof msg.patch === 'object' ? msg.patch : {};
-    const cur = { ...(client.room.presenceByPeer.get(client.peer) || {}) };
-    for (const k of Object.keys(patch)) {
-      if (patch[k] === null) delete cur[k];
-      else cur[k] = patch[k];
+    const cur = { ...(room.presenceByPeer.get(client.peer) || {}) };
+    for (const k of Object.keys(patch)) {         // клики, время и фазы игры игроки менять не могут
+      if (!(isHost ? HOSTF : OPEN).includes(k)) continue;
+      if (patch[k] === null) delete cur[k]; else cur[k] = patch[k];
     }
-    client.room.presenceByPeer.set(client.peer, cur);
-    broadcastPeers(client.room);
+    if (JSON.stringify(cur).length > 4096) return;
+    room.presenceByPeer.set(client.peer, cur);
+    if (isHost && 'ph' in patch) {                // сервер следит за фазами, чтобы проверять клики
+      room.ph = cur.ph;
+      if (cur.ph === 'game') startRound(room, cur);
+      else if (cur.ph === 'lobby') { clearTimeout(room.endT); resetRound(room); }
+    }
+    schedule(room);
+    return;
+  }
+
+  if (msg.t === 'click' && client.room && client.peer) {
+    onClick(client.room, client, msg);
     return;
   }
 
@@ -385,13 +509,17 @@ server.on('upgrade', (req, socket) => {
     uid: null,
     peer: null,
     closed: false,
+    tokens: 60,
+    lastSeen: Date.now(),
   };
+  allClients.add(client);
 
   let buffer = Buffer.alloc(0);
   let fragOpcode = 0;
   let fragChunks = [];
 
   socket.on('data', (chunk) => {
+    client.lastSeen = Date.now();
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length >= 2) {
       const b0 = buffer[0];
@@ -417,6 +545,7 @@ server.on('upgrade', (req, socket) => {
         offset = 10;
       }
 
+      if (payloadLen > 16384) { closeClientSocket(client); return; }
       const maskLen = masked ? 4 : 0;
       if (buffer.length < offset + maskLen + payloadLen) return;
 
@@ -470,9 +599,12 @@ server.on('upgrade', (req, socket) => {
   });
 
   const onEnd = () => {
+    allClients.delete(client);
     client.closed = true;
     detachClient(client, false);
   };
+  // клиент оборвал соединение (закрыл вкладку): без этого сервер считал бы его «ещё тут» и не пускал обратно
+  socket.on('end', () => { try { socket.end(); } catch {} onEnd(); });
   socket.on('close', onEnd);
   socket.on('error', onEnd);
 });
