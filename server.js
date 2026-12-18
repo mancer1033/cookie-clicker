@@ -25,26 +25,34 @@ const server = http.createServer((req, res) => {
   });
 });
 const wss = new WebSocketServer({ server, maxPayload: 8192 });
+const GRACE = +process.env.GRACE_MS || 10000;   // сколько держим место за тем, кто закрыл вкладку
 const dead = new Set();                         // удалённые лобби: по их ссылкам войти нельзя
 const bury = n => { dead.add(n); if (dead.size > 20000) dead.delete(dead.values().next().value); };
-const rooms = new Map();                       // имя -> { peers: Map(id -> {ws, p}), hostId, q }
+const rooms = new Map();                       // имя -> { peers: Map(id -> {ws, p, uid, timer}), hostId, q }
 const OPEN = ['nick', 'clicks', 'done'];       // что могут менять обычные игроки
 const HOSTF = ['host', 'acc', 'rej', 'ph', 'ep', 'seed', 'loser', 'loserNick', 'closed', 'req', 'max', ...OPEN];
 const uid = () => Math.random().toString(36).slice(2, 12);
+const live = v => v.ws && v.ws.readyState === 1;
 
 function flush(room) {
   room.q = false;
   const list = [...room.peers].map(([id, v]) => [id, v.p]);
-  for (const [id, v] of room.peers)
-    if (v.ws.readyState === 1) v.ws.send(JSON.stringify({ t: 'peers', me: id, peers: list }));
+  for (const [id, v] of room.peers) if (live(v)) v.ws.send(JSON.stringify({ t: 'peers', me: id, peers: list }));
 }
 function schedule(room) { if (!room.q) { room.q = true; setTimeout(() => flush(room), 30); } }
-function leave(ws) {
-  const room = rooms.get(ws.room); if (!room) return;
-  room.peers.delete(ws.id);
-  if (room.hostId === ws.id) room.hostId = null;
-  if (!room.peers.size) { rooms.delete(ws.room); bury(ws.room); } else schedule(room);
-  ws.room = null;
+function closeRoom(name, room, exceptId, why) {   // стереть комнату и выкинуть всех
+  for (const [id, v] of room.peers) {
+    clearTimeout(v.timer);
+    if (id !== exceptId && live(v)) v.ws.send(JSON.stringify({ t: 'closed', why }));
+    if (v.ws) v.ws.room = null;
+  }
+  rooms.delete(name); bury(name);
+}
+function drop(name, room, id) {                   // окончательно убрать игрока
+  const v = room.peers.get(id); if (!v) return;
+  clearTimeout(v.timer); room.peers.delete(id);
+  if (room.hostId === id) return closeRoom(name, room, null, 'host');
+  if (!room.peers.size) { rooms.delete(name); bury(name); } else schedule(room);
 }
 
 wss.on('connection', ws => {
@@ -56,13 +64,21 @@ wss.on('connection', ws => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (m.t === 'join' && !ws.room) {
       if (typeof m.room !== 'string' || !/^[a-z0-9_.-]{1,48}$/.test(m.room)) return;
+      if (typeof m.uid !== 'string' || !/^[a-z0-9]{8,40}$/.test(m.uid)) return;
       let room = rooms.get(m.room);
       if (!room) {                              // новую комнату может открыть только создатель
         if (!m.create || dead.has(m.room)) return ws.send(JSON.stringify({ t: 'err', why: 'gone' }));
         rooms.set(m.room, room = { peers: new Map(), hostId: null, q: false });
       }
-      if (room.peers.size >= 12) return ws.send(JSON.stringify({ t: 'err', why: 'full' }));
-      ws.room = m.room; room.peers.set(ws.id, { ws, p: {} }); schedule(room);
+      const same = [...room.peers].find(([, v]) => v.uid === m.uid);
+      if (same) {
+        if (live(same[1])) return ws.send(JSON.stringify({ t: 'err', why: 'dup' }));   // уже в лобби в другой вкладке
+        clearTimeout(same[1].timer); same[1].ws = ws; ws.id = same[0];                   // вернулся за 10 секунд
+      } else {
+        if (room.peers.size >= 12) return ws.send(JSON.stringify({ t: 'err', why: 'full' }));
+        room.peers.set(ws.id, { ws, p: {}, uid: m.uid, timer: null });
+      }
+      ws.room = m.room; schedule(room);
     } else if (m.t === 'pres' && ws.room) {
       const room = rooms.get(ws.room), me = room && room.peers.get(ws.id);
       if (!me || !m.patch || typeof m.patch !== 'object') return;
@@ -75,18 +91,20 @@ wss.on('connection', ws => {
       }
       if (JSON.stringify(next).length > 4096) return;
       me.p = next; schedule(room);
-    } else if (m.t === 'close' && ws.room) {   // создатель удаляет лобби: выкидываем всех и стираем комнату
+    } else if (m.t === 'close' && ws.room) {   // создатель удаляет лобби
       const name = ws.room, room = rooms.get(name);
-      if (room && room.hostId === ws.id) {
-        for (const [id, v] of room.peers) {
-          if (id !== ws.id && v.ws.readyState === 1) v.ws.send(JSON.stringify({ t: 'closed' }));
-          v.ws.room = null;
-        }
-        rooms.delete(name); bury(name);
-      }
+      if (room && room.hostId === ws.id) closeRoom(name, room, ws.id, 'del');
+    } else if (m.t === 'bye' && ws.room) {     // игрок сам нажал «Выйти»
+      const name = ws.room, room = rooms.get(name);
+      ws.room = null; if (room) drop(name, room, ws.id);
     }                                           // t:'ping' — просто держит сервер «живым»
   });
-  ws.on('close', () => { clearInterval(refill); leave(ws); });
+  ws.on('close', () => {                        // вкладку закрыли: держим место GRACE мс
+    clearInterval(refill);
+    const name = ws.room, room = name && rooms.get(name), v = room && room.peers.get(ws.id);
+    if (!v || v.ws !== ws) return;
+    v.ws = null; v.timer = setTimeout(() => drop(name, room, ws.id), GRACE); schedule(room);
+  });
 });
 setInterval(() => wss.clients.forEach(ws => { if (!ws.alive) return ws.terminate(); ws.alive = false; ws.ping(); }), 25000);
 server.listen(PORT, () => console.log('Слушаю порт', PORT));
