@@ -117,10 +117,11 @@ function connectRoom(){return new Promise((resolve,reject)=>{
    if(me&&!srv.some(x=>x[0]===me))srv.push([me,mine]);rebuild();notify();send({t:'pres',patch});return Promise.resolve()},
   leave:()=>{clearInterval(ka);send({t:'bye'});ws.close();return Promise.resolve()},
   close:()=>{send({t:'close'});setTimeout(()=>{clearInterval(ka);ws.close()},300);return Promise.resolve()}};
- ws.onopen=()=>resolve({join:(name,create)=>new Promise((ok,no)=>{joinCb={ok,no};send({t:'join',room:name,create:!!create,uid})})});
+ ws.onopen=()=>resolve({join:(name,create)=>new Promise((ok,no)=>{joinCb={ok,no,n:0,name,create};send({t:'join',room:name,create:!!create,uid})})});
  ws.onerror=()=>reject(new Error('ws'));
  ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}
-  if(m.t==='err'){if(joinCb)joinCb.no(new Error(m.why));joinCb=null;return}
+  if(m.t==='err'){if(m.why==='dup'&&joinCb&&joinCb.n<3){joinCb.n++;const c=joinCb;setTimeout(()=>send({t:'join',room:c.name,create:!!c.create,uid}),1000);return}
+  if(joinCb)joinCb.no(new Error(m.why));joinCb=null;return}
   if(m.t==='closed'){if(Rm&&Room===Rm)end(m.why==='host'?'Создатель вышел из игры, лобби закрыто':'Лобби было удалено создателем');return}
   if(m.t!=='peers')return;me=m.me;srv=m.peers;rebuild();
   if(joinCb){const e=srv.find(x=>x[0]===me);mine=e?{...e[1]}:{};rebuild();joinCb.ok(Room);joinCb=null;ka=setInterval(()=>send({t:'ping'}),20000)}notify()};
@@ -129,7 +130,7 @@ function connectRoom(){return new Promise((resolve,reject)=>{
 async function enter(i,h,c){
  id=i;const r=await connectRoom().catch(()=>null);if(!r){id=null;modal('Не удалось подключиться к серверу');return show('menu')}
  host=h;if(c)cfg=c;seen=false;ep=0;lastPh='';
- try{Rm=await r.join('l'+i,host)}catch(e){id=null;if(e.message==='gone')try{localStorage.removeItem('h_'+i)}catch(x){}modal(e.message==='dup'?'Вы уже в этом лобби: оно открыто в другой вкладке':e.message==='full'?'Лобби переполнено':'Лобби не найдено или было удалено');history.replaceState(null,'',location.pathname+location.search);return show('menu')}
+ try{Rm=await r.join('l'+i,host)}catch(e){id=null;if(e.message==='gone')try{localStorage.removeItem('h_'+i)}catch(x){}modal(e.message==='banned'?'Вы отсутствовали больше 10 секунд, поэтому вернуться в это лобби нельзя':e.message==='dup'?'Вы уже в этом лобби: оно открыто в другой вкладке':e.message==='full'?'Лобби переполнено':'Лобби не найдено или было удалено');history.replaceState(null,'',location.pathname+location.search);return show('menu')}
  Rm.onPeers(tick);
  if(!Rm.peers().find(p=>p.isMe).presence.nick)Rm.presence(host?{host:1,nick,acc:[],rej:[],ph:'lobby',ep:0,req:cfg.req?1:0,max:cfg.max}:{nick,clicks:0,done:null});
  show('lobby');render();

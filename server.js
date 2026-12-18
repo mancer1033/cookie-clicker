@@ -48,9 +48,10 @@ function closeRoom(name, room, exceptId, why) {   // стереть комнат
   }
   rooms.delete(name); bury(name);
 }
-function drop(name, room, id) {                   // окончательно убрать игрока
+function drop(name, room, id, ban) {                   // окончательно убрать игрока
   const v = room.peers.get(id); if (!v) return;
   clearTimeout(v.timer); room.peers.delete(id);
+  if (ban) room.banned.add(v.uid);
   if (room.hostId === id) return closeRoom(name, room, null, 'host');
   if (!room.peers.size) { rooms.delete(name); bury(name); } else schedule(room);
 }
@@ -68,8 +69,9 @@ wss.on('connection', ws => {
       let room = rooms.get(m.room);
       if (!room) {                              // новую комнату может открыть только создатель
         if (!m.create || dead.has(m.room)) return ws.send(JSON.stringify({ t: 'err', why: 'gone' }));
-        rooms.set(m.room, room = { peers: new Map(), hostId: null, q: false });
+        rooms.set(m.room, room = { peers: new Map(), hostId: null, q: false, banned: new Set() });
       }
+      if (room.banned.has(m.uid)) return ws.send(JSON.stringify({ t: 'err', why: 'banned' }));   // не вернулся за 10 секунд
       const same = [...room.peers].find(([, v]) => v.uid === m.uid);
       if (same) {
         if (live(same[1])) return ws.send(JSON.stringify({ t: 'err', why: 'dup' }));   // уже в лобби в другой вкладке
@@ -103,7 +105,7 @@ wss.on('connection', ws => {
     clearInterval(refill);
     const name = ws.room, room = name && rooms.get(name), v = room && room.peers.get(ws.id);
     if (!v || v.ws !== ws) return;
-    v.ws = null; v.timer = setTimeout(() => drop(name, room, ws.id), GRACE); schedule(room);
+    v.ws = null; v.timer = setTimeout(() => drop(name, room, ws.id, true), GRACE); schedule(room);
   });
 });
 setInterval(() => wss.clients.forEach(ws => { if (!ws.alive) return ws.terminate(); ws.alive = false; ws.ping(); }), 25000);
