@@ -11,7 +11,7 @@
 
 ## Бесплатный деплой на Render
 
-1. **GitHub.** Зарегистрируйся на github.com, нажми New repository (имя, например, `cookie-clicker`), затем «uploading an existing file» и перетащи в репозиторий содержимое этой папки: `server.js`, `package.json`, `render.yaml`, `README.md` и папку `public` с `index.html`. Нажми Commit changes. Папку `node_modules` загружать не нужно.
+1. **GitHub.** Зарегистрируйся на github.com, нажми New repository (имя, например, `cookie-clicker`), затем «uploading an existing file» и перетащи в репозиторий содержимое этой папки: `server.js`, `package.json`, `render.yaml`, `README.md` и папку `public` (в ней `index.html` и музыка `tense_round_meme.mp3`). Нажми Commit changes. Папку `node_modules` загружать не нужно.
 2. **Render.** Зайди на render.com и войди через GitHub.
 3. Нажми **New +** → **Web Service** → выбери свой репозиторий.
 4. Настройки (если не подставились сами):

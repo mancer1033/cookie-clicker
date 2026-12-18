@@ -3,14 +3,30 @@ const http = require('http'), fs = require('fs'), path = require('path');
 const { WebSocketServer } = require('ws');
 const PORT = process.env.PORT || 3000;
 const page = path.join(__dirname, 'public', 'index.html');
+const types = { '.html': 'text/html; charset=utf-8', '.mp3': 'audio/mpeg' };
 const server = http.createServer((req, res) => {
-  if (req.url === '/health') return res.end('ok');
-  fs.readFile(page, (e, d) => {
-    if (e) { res.writeHead(500); return res.end('error'); }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(d);
+  let u = req.url.split('?')[0];
+  if (u === '/health') return res.end('ok');
+  if (u === '/') u = '/index.html';
+  const f = path.join(__dirname, 'public', path.basename(u));   // basename: выйти из папки нельзя
+  fs.stat(f, (e, st) => {
+    if (e || !st.isFile()) { res.writeHead(404); return res.end('not found'); }
+    const type = types[path.extname(f)] || 'application/octet-stream';
+    const h = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': type.startsWith('audio') ? 'public, max-age=86400' : 'no-cache' };
+    const m = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');   // Range нужен Safari для аудио
+    if (m) {
+      const a = m[1] === '' ? st.size - +m[2] : +m[1], b = m[1] === '' || m[2] === '' ? st.size - 1 : Math.min(+m[2], st.size - 1);
+      if (!(a >= 0 && a <= b && a < st.size)) { res.writeHead(416, { 'Content-Range': 'bytes */' + st.size }); return res.end(); }
+      res.writeHead(206, { ...h, 'Content-Range': `bytes ${a}-${b}/${st.size}`, 'Content-Length': b - a + 1 });
+      return fs.createReadStream(f, { start: a, end: b }).pipe(res);
+    }
+    res.writeHead(200, { ...h, 'Content-Length': st.size });
+    fs.createReadStream(f).pipe(res);
   });
 });
 const wss = new WebSocketServer({ server, maxPayload: 8192 });
+const dead = new Set();                         // удалённые лобби: по их ссылкам войти нельзя
+const bury = n => { dead.add(n); if (dead.size > 20000) dead.delete(dead.values().next().value); };
 const rooms = new Map();                       // имя -> { peers: Map(id -> {ws, p}), hostId, q }
 const OPEN = ['nick', 'clicks', 'done'];       // что могут менять обычные игроки
 const HOSTF = ['host', 'acc', 'rej', 'ph', 'ep', 'seed', 'loser', 'loserNick', 'closed', 'req', 'max', ...OPEN];
@@ -27,7 +43,7 @@ function leave(ws) {
   const room = rooms.get(ws.room); if (!room) return;
   room.peers.delete(ws.id);
   if (room.hostId === ws.id) room.hostId = null;
-  if (!room.peers.size) rooms.delete(ws.room); else schedule(room);
+  if (!room.peers.size) { rooms.delete(ws.room); bury(ws.room); } else schedule(room);
   ws.room = null;
 }
 
@@ -41,8 +57,11 @@ wss.on('connection', ws => {
     if (m.t === 'join' && !ws.room) {
       if (typeof m.room !== 'string' || !/^[a-z0-9_.-]{1,48}$/.test(m.room)) return;
       let room = rooms.get(m.room);
-      if (!room) rooms.set(m.room, room = { peers: new Map(), hostId: null, q: false });
-      if (room.peers.size >= 12) return ws.send(JSON.stringify({ t: 'err' }));
+      if (!room) {                              // новую комнату может открыть только создатель
+        if (!m.create || dead.has(m.room)) return ws.send(JSON.stringify({ t: 'err', why: 'gone' }));
+        rooms.set(m.room, room = { peers: new Map(), hostId: null, q: false });
+      }
+      if (room.peers.size >= 12) return ws.send(JSON.stringify({ t: 'err', why: 'full' }));
       ws.room = m.room; room.peers.set(ws.id, { ws, p: {} }); schedule(room);
     } else if (m.t === 'pres' && ws.room) {
       const room = rooms.get(ws.room), me = room && room.peers.get(ws.id);
@@ -63,7 +82,7 @@ wss.on('connection', ws => {
           if (id !== ws.id && v.ws.readyState === 1) v.ws.send(JSON.stringify({ t: 'closed' }));
           v.ws.room = null;
         }
-        rooms.delete(name);
+        rooms.delete(name); bury(name);
       }
     }                                           // t:'ping' — просто держит сервер «живым»
   });
