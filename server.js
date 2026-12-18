@@ -3,7 +3,7 @@ const http = require('http'), fs = require('fs'), path = require('path');
 const { WebSocketServer } = require('ws');
 const PORT = process.env.PORT || 3000;
 const page = path.join(__dirname, 'public', 'index.html');
-const types = { '.html': 'text/html; charset=utf-8', '.mp3': 'audio/mpeg' };
+const types = { '.html': 'text/html; charset=utf-8', '.mp3': 'audio/mpeg' , '.png': 'image/png'};
 const server = http.createServer((req, res) => {
   let u = req.url.split('?')[0];
   if (u === '/health') return res.end('ok');
