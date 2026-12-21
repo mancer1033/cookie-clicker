@@ -36,7 +36,10 @@ const INTRO = 5000;                              // отсчёт перед ра
 const PLAY = 19050;                              // длина раунда = момент стона в песне (19.05 с). Должно совпадать с PLAY в public/index.html
 const END_GRACE = 250;                           // запас на задержку сети
 const RETURN_MS = Number(process.env.ROUND_RETURN_MS) || 12000;   // через сколько всех возвращает в лобби
-const MAX1 = 17, MAX5 = 70, STRIKES = 12;        // максимум кликов за 1 с и за 5 с, сколько нарушений терпим
+const MAX1 = 40, MAX5 = 160;                     // потолок кликов за 1 с и за 5 с: лишние просто не засчитываются, но НИКОГО не банят (быстро тапают и с телефона четырьмя пальцами)
+const AFK_MS = Number(process.env.AFK_MS) || 120000;              // сколько можно быть вне вкладки/браузера до кика за AFK
+const LOAD_RETRY_MS = Number(process.env.LOAD_RETRY_MS) || 5000; // через сколько повторять загрузку игры тем, кого не перекинуло
+const LOAD_TRIES = 3;                                             // сколько раз повторяем, потом начинаем без недогрузивших
 const OPEN = ['nick'];                           // что могут менять обычные игроки
 const HOSTF = ['host', 'acc', 'rej', 'ph', 'ep', 'seed', 'tgt', 'closed', 'req', 'max', ...OPEN];   // что может менять создатель
 
@@ -52,24 +55,64 @@ function setP(room, peer, patch) {
 }
 function stat(room, peer) {
   let s = room.stats.get(peer);
-  if (!s) room.stats.set(peer, s = { clicks: 0, win: [], iv: [], hp: [], lastTs: null, strikes: 0, dq: false, done: null });
+  if (!s) room.stats.set(peer, s = { clicks: 0, win: [], iv: [], lastTs: null, dq: false, done: null });
   return s;
 }
 function resetRound(room) {
   room.stats.clear();
   for (const peer of room.presenceByPeer.keys()) setP(room, peer, { clicks: 0, done: null, dq: null });
 }
-function roundMembers(room) {                    // создатель + принятые игроки, которые ещё в лобби
+function roundMembers(room) {                    // участники раунда: состав после загрузки, а до неё создатель + принятые игроки
   const hp = room.uidToPeer.get(room.hostUid), acc = (room.presenceByPeer.get(hp) || {}).acc;
-  return [hp, ...(Array.isArray(acc) ? acc : [])].filter((p, i, a) => p && room.presenceByPeer.has(p) && a.indexOf(p) === i);
+  const base = room.roster || [hp, ...(Array.isArray(acc) ? acc : [])];
+  return base.filter((p, i, a) => p && room.presenceByPeer.has(p) && a.indexOf(p) === i);
 }
-function startRound(room, hostPres) {
-  room.t0 = Date.now();
-  room.tgt = Math.min(300, Math.max(20, Number(hostPres.tgt) || 175));   // одно число кликов для всех
-  room.early = false;
-  clearTimeout(room.endT); clearTimeout(room.retT);
+const liveMembers = room => roundMembers(room).filter(p => room.clients.has(p));   // кто сейчас на связи
+
+// Запуск раунда в два шага, чтобы никого не потерять:
+// 1) создатель нажал «Старт»: все участники загружают игровую сцену и присылают «готов»;
+// 2) когда готовы ВСЕ, сервер даёт общий сигнал «go». Кого не перекинуло за LOAD_RETRY_MS, тому загрузка запускается заново.
+function beginLoad(room, hostPres) {
+  clearTimeout(room.endT); clearTimeout(room.retT); clearTimeout(room.loadT);
+  room.roster = null; room.ep = Number(hostPres.ep) || 0;
+  room.pendTgt = Math.min(300, Math.max(20, Number(hostPres.tgt) || 175));   // одно число кликов для всех
+  room.ready = new Set(); room.loadTries = 0; room.ph = 'loading';
   resetRound(room);
+  setP(room, room.uidToPeer.get(room.hostUid), { ro: null });
+  room.loadT = setTimeout(() => loadCheck(room), LOAD_RETRY_MS);
+}
+function checkReady(room) {
+  if (room.dead || room.ph !== 'loading') return;
+  const need = liveMembers(room);
+  if (need.length && need.every(p => room.ready.has(p))) go(room, need);
+}
+function loadCheck(room) {
+  if (room.dead || room.ph !== 'loading') return;
+  const need = liveMembers(room), miss = need.filter(p => !room.ready.has(p));
+  if (!need.length) return abortLoad(room);
+  if (!miss.length) return go(room, need);
+  if (++room.loadTries > LOAD_TRIES) {                                       // не дождались: играем с теми, кто готов
+    const ok = need.filter(p => room.ready.has(p));
+    return ok.length >= 2 ? go(room, ok) : abortLoad(room);
+  }
+  for (const p of miss) sendJson(room.clients.get(p), { t: 'load', ep: room.ep });   // повторная загрузка тем, кто ещё в лобби
+  room.loadT = setTimeout(() => loadCheck(room), LOAD_RETRY_MS);
+}
+function go(room, ids) {
+  clearTimeout(room.loadT);
+  room.roster = ids; room.ph = 'game'; room.tgt = room.pendTgt; room.t0 = Date.now(); room.early = false;
+  resetRound(room);
+  setP(room, room.uidToPeer.get(room.hostUid), { ro: ids });
+  for (const p of ids) sendJson(room.clients.get(p), { t: 'go', ep: room.ep });
   room.endT = setTimeout(() => endRound(room), INTRO + PLAY + END_GRACE);
+  schedule(room);
+}
+function abortLoad(room) {
+  clearTimeout(room.loadT);
+  room.ph = 'lobby'; room.roster = null;
+  setP(room, room.uidToPeer.get(room.hostUid), { ph: 'lobby', ro: null });
+  for (const c of room.clients.values()) sendJson(c, { t: 'abort' });
+  schedule(room);
 }
 function endRound(room) {
   if (room.dead || room.ph !== 'game') return;
@@ -86,19 +129,16 @@ function endRound(room) {
   room.ph = 'res';
   room.retT = setTimeout(() => {
     if (room.dead) return;
-    setP(room, hp, { ph: 'lobby', loser: null, loserNick: null });
-    room.ph = 'lobby'; resetRound(room); schedule(room);
+    setP(room, hp, { ph: 'lobby', loser: null, loserNick: null, ro: null });
+    room.ph = 'lobby'; room.roster = null; resetRound(room); schedule(room);
   }, RETURN_MS);
   schedule(room);
 }
-function sus(s) {                                // признаки автокликера, иначе null
-  if (s.hp.length >= 30 && s.hp.slice(-30).filter(h => h < 8).length >= 26) return 'нереально короткое нажатие кнопки';
-  if (s.iv.length >= 40) {                       // у робота интервалы между кликами почти одинаковые
-    const l = s.iv.slice(-40), med = [...l].sort((a, b) => a - b)[20];
-    // браузеры с грубым таймером (Tor и т.п.) время кликов не присылают, их это не касается
-    if (l.filter(d => Math.abs(d - med) <= 3).length >= 34) return 'слишком ровный ритм';
-  }
-  return null;
+function sus(s) {                                // автокликер = ВСЕ клики через одинаковый интервал, иначе null
+  if (s.iv.length < 50) return null;
+  const l = s.iv.slice(-50), med = [...l].sort((a, b) => a - b)[25];
+  // у человека (даже с телефона четырьмя пальцами) интервалы всегда «гуляют», у робота почти не отличаются
+  return l.filter(d => Math.abs(d - med) <= 2.5).length >= 45 ? 'все клики с одинаковым интервалом' : null;
 }
 function flag(room, peer, s, why) {
   s.dq = true; setP(room, peer, { dq: 1 }); schedule(room);
@@ -110,17 +150,11 @@ function onClick(room, client, m) {
   const el = now - room.t0;
   if (el < INTRO - 300 || el > INTRO + PLAY + END_GRACE) return;           // только во время раунда
   s.win = s.win.filter(t => now - t < 5000);
-  if (AC && (s.win.filter(t => now - t < 1000).length >= MAX1 || s.win.length >= MAX5)) {
-    if (++s.strikes >= STRIKES) flag(room, peer, s, 'слишком частые клики');
-    return;                                                                // лишний клик не засчитывается
-  }
+  if (s.win.filter(t => now - t < 1000).length >= MAX1 || s.win.length >= MAX5) return;   // нереальный поток (флуд): не засчитываем, без бана
   s.win.push(now); s.clicks++;
-  if (AC) {
-    if (typeof m.ts === 'number') {
-      if (s.lastTs != null) { const d = m.ts - s.lastTs; if (d > 0 && d < 2000) { s.iv.push(d); if (s.iv.length > 60) s.iv.shift(); } }
-      s.lastTs = m.ts;
-    }
-    if (typeof m.hp === 'number' && m.hp >= 0) { s.hp.push(m.hp); if (s.hp.length > 60) s.hp.shift(); }
+  if (AC && typeof m.ts === 'number') {            // время клика в браузере: считаем только разброс интервалов
+    if (s.lastTs != null) { const d = m.ts - s.lastTs; if (d > 0 && d < 2000) { s.iv.push(d); if (s.iv.length > 60) s.iv.shift(); } }
+    s.lastTs = m.ts;
     const why = sus(s); if (why) return flag(room, peer, s, why);
   }
   if (s.clicks >= room.tgt) { s.done = Math.round(el - INTRO); setP(room, peer, { clicks: s.clicks, done: s.done }); }
@@ -133,8 +167,17 @@ function onClick(room, client, m) {
 }
 setInterval(() => {                              // раз в секунду: лимит сообщений и отключение «мёртвых» соединений
   const now = Date.now();
-  for (const c of allClients) { c.tokens = 60; if (now - c.lastSeen > 60000) { try { c.socket.destroy(); } catch {} } }
+  for (const c of allClients) {
+    c.tokens = 60;
+    if (now - c.lastSeen > (c.hiddenAt ? AFK_MS + 30000 : 60000)) { try { c.socket.destroy(); } catch {} }
+    if (c.hiddenAt && c.room && now - c.hiddenAt > AFK_MS) kickAfk(c);
+  }
 }, 1000);
+function kickAfk(c) {                            // игрок слишком долго вне вкладки/браузера
+  const room = c.room; c.hiddenAt = null; if (!room) return;
+  if (c.uid === room.hostUid) destroyRoom(room, 'afk');
+  else { sendJson(c, { t: 'kick', why: 'afk' }); detachClient(c, true); setTimeout(() => closeClientSocket(c), 200); }
+}
 
 function encodeWsFrame(opcode, payloadBuf) {
   const len = payloadBuf.length;
@@ -188,7 +231,7 @@ function getOrCreateRoom(name) {
       leftAtByUid: new Map(),
       bannedUids: new Set(),
       cleanupTimer: null,
-      ph: 'lobby', t0: 0, tgt: 175, stats: new Map(), q: false, endT: null, retT: null, dead: false, early: false,
+      ph: 'lobby', t0: 0, tgt: 175, ep: 0, roster: null, ready: new Set(), loadT: null, loadTries: 0, pendTgt: 175, stats: new Map(), q: false, endT: null, retT: null, dead: false, early: false,
     };
     rooms.set(name, room);
   }
@@ -204,7 +247,7 @@ function broadcastPeers(room) {
 }
 
 function destroyRoom(room, reason) {
-  room.dead = true; clearTimeout(room.endT); clearTimeout(room.retT); bury(room.name);
+  room.dead = true; clearTimeout(room.endT); clearTimeout(room.retT); clearTimeout(room.loadT); bury(room.name);
   if (room.cleanupTimer) {
     clearTimeout(room.cleanupTimer);
     room.cleanupTimer = null;
@@ -227,6 +270,7 @@ function detachClient(client, explicitBye) {
   if (room.clients.get(client.peer) === client) {
     room.clients.delete(client.peer);
   }
+  if (room.ph === 'loading') setTimeout(() => checkReady(room), 0);   // вдруг ждали только его
 
   const isHost = client.uid && room.hostUid === client.uid;
   if (isHost) {
@@ -249,7 +293,6 @@ function detachClient(client, explicitBye) {
     room.presenceByPeer.delete(client.peer);
     if (client.uid) {
       room.uidToPeer.delete(client.uid);
-      room.bannedUids.add(client.uid);
     }
     broadcastPeers(room);
     return;
@@ -262,7 +305,6 @@ function detachClient(client, explicitBye) {
       if (room.leftAtByUid.get(client.uid) !== leftAt) return;
       const reconnected = Array.from(room.clients.values()).some((c) => c.uid === client.uid);
       if (!reconnected && rooms.get(room.name) === room) {
-        room.bannedUids.add(client.uid);
         room.presenceByPeer.delete(client.peer);
         room.uidToPeer.delete(client.uid);
         broadcastPeers(room);
@@ -308,15 +350,9 @@ function handleMessage(client, raw) {
       room.hostUid = uid;
     }
 
-    if (room.bannedUids.has(uid)) {
-      sendJson(client, { t: 'err', why: 'banned' });
-      return;
-    }
-
-    const leftAt = room.leftAtByUid.get(uid);
-    if (leftAt && Date.now() - leftAt > RECONNECT_GRACE_MS) {
-      room.bannedUids.add(uid);
-      sendJson(client, { t: 'err', why: 'banned' });
+    // зашёл на сайт без ссылки (auto): возвращаем только того, кто закрыл вкладку меньше 10 секунд назад
+    if (msg.auto && !room.uidToPeer.has(uid)) {
+      sendJson(client, { t: 'err', why: 'noresume' });
       return;
     }
 
@@ -376,11 +412,27 @@ function handleMessage(client, raw) {
     if (JSON.stringify(cur).length > 4096) return;
     room.presenceByPeer.set(client.peer, cur);
     if (isHost && 'ph' in patch) {                // сервер следит за фазами, чтобы проверять клики
-      room.ph = cur.ph;
-      if (cur.ph === 'game') startRound(room, cur);
-      else if (cur.ph === 'lobby') { clearTimeout(room.endT); resetRound(room); }
+      if (cur.ph === 'game') beginLoad(room, cur);
+      else {
+        room.ph = cur.ph;
+        if (cur.ph === 'lobby' || cur.ph === 'cd') {
+          clearTimeout(room.endT); clearTimeout(room.loadT); room.roster = null;
+          resetRound(room); setP(room, client.peer, { ro: null });
+        }
+      }
     }
     schedule(room);
+    return;
+  }
+
+  if (msg.t === 'ready' && client.room && client.peer) {   // игрок загрузил игровую сцену
+    const r = client.room;
+    if (r.ph === 'loading' && Number(msg.ep) === r.ep && liveMembers(r).includes(client.peer)) { r.ready.add(client.peer); checkReady(r); }
+    return;
+  }
+
+  if (msg.t === 'vis') {                          // игрок ушёл со вкладки/из браузера (1) или вернулся (0)
+    client.hiddenAt = msg.h ? (client.hiddenAt || Date.now()) : null;
     return;
   }
 
@@ -510,6 +562,7 @@ server.on('upgrade', (req, socket) => {
     peer: null,
     closed: false,
     tokens: 60,
+    hiddenAt: null,
     lastSeen: Date.now(),
   };
   allClients.add(client);
