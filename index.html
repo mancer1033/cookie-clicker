@@ -37,6 +37,7 @@ input[type=range]{width:100%}label{display:flex;gap:8px;align-items:center;margi
 .scr{z-index:1}#game{z-index:3;touch-action:none;animation:fade .5s both}
 @keyframes fade{from{opacity:0}}
 #msg.pop{animation:pop .55s cubic-bezier(.2,1.4,.4,1) both}
+#snd{position:fixed;left:50%;bottom:calc(16px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:999px;z-index:15;font-weight:700;white-space:nowrap;animation:pop .5s both}
 @keyframes pop{from{opacity:0;transform:translateY(26px) scale(.9)}}
 #menu>:not(.logo),#create .card,#lobby{animation:pop .55s cubic-bezier(.2,1.4,.4,1) both}
 #menu>h1{animation-delay:.1s}#menu>p{animation-delay:.2s}#menu>button{animation:pop .55s cubic-bezier(.2,1.4,.4,1) .3s both,pulse 1.8s ease-in-out .9s infinite}
@@ -72,6 +73,7 @@ img{-webkit-user-drag:none;user-drag:none;pointer-events:none}
 <div id="hud"><div id="tm"></div><div id="pr"><i></i></div><div id="cn"></div><div id="msg"></div></div>
 <div id="lb" class="hidden"></div><button id="clk">КЛИК!</button><button id="mt"></button></section>
 <div id="md" class="hidden"><div class="card"><h2>Ошибка</h2><p id="mdt"></p><div class="btns"><button data-a="ok">ОК</button></div></div></div>
+<div id="snd" class="hidden">🔊 Нажми, чтобы включить звук</div>
 <div id="toast"></div>
 <script>
 (()=>{
@@ -99,7 +101,18 @@ let AC_=null;
 function actx(){if(!AC_){try{AC_=new(window.AudioContext||window.webkitAudioContext)()}catch(e){}}if(AC_&&AC_.state==='suspended')AC_.resume().catch(()=>{});return AC_}
 function beep(f,d,v=.22){if(muted)return;const a=actx();if(!a||a.state!=='running')return;const o=a.createOscillator(),g=a.createGain(),t=a.currentTime;
  o.type='triangle';o.frequency.value=f;g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(v,t+.012);g.gain.exponentialRampToValueAtTime(.001,t+d);o.connect(g);g.connect(a.destination);o.start(t);o.stop(t+d+.03)}
+const snd=()=>{const a=actx();return a&&a.state==='running'&&!muted?a:null};
+function kick(v=.5,f0=170){const a=snd();if(!a)return;const t=a.currentTime,o=a.createOscillator(),g=a.createGain();o.type='sine';o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(40,t+.17);g.gain.setValueAtTime(v,t);g.gain.exponentialRampToValueAtTime(.001,t+.32);o.connect(g);g.connect(a.destination);o.start(t);o.stop(t+.34)}
+function hiss(d=.25,v=.2,hp=3000){const a=snd();if(!a)return;const n=Math.floor(a.sampleRate*d),b=a.createBuffer(1,n,a.sampleRate),c=b.getChannelData(0);for(let i=0;i<n;i++)c[i]=(Math.random()*2-1)*Math.pow(1-i/n,2);
+ const s=a.createBufferSource(),f=a.createBiquadFilter(),g=a.createGain();s.buffer=b;f.type='highpass';f.frequency.value=hp;g.gain.value=v;s.connect(f);f.connect(g);g.connect(a.destination);s.start()}
+function riser(d=5,v=.12){const a=snd();if(!a)return;const t=a.currentTime,o=a.createOscillator(),f=a.createBiquadFilter(),g=a.createGain();o.type='sawtooth';o.frequency.setValueAtTime(90,t);o.frequency.exponentialRampToValueAtTime(700,t+d);
+ f.type='lowpass';f.frequency.setValueAtTime(300,t);f.frequency.exponentialRampToValueAtTime(5000,t+d);g.gain.setValueAtTime(.001,t);g.gain.exponentialRampToValueAtTime(v,t+d*.95);g.gain.linearRampToValueAtTime(0,t+d);o.connect(f);f.connect(g);g.connect(a.destination);o.start(t);o.stop(t+d+.05)}
+// отсчёт 5…1: нарастающий свист + удар на каждую секунду, на двойке и единице ещё и «снейр»; на старте мощный удар с крэшем
+function introTick(n){if(n===5)riser(5);kick(n<=2?.75:.55);hiss(.07,.14,6000);if(n<=2)hiss(.16,.25,1800);beep(n===1?880:440+(5-n)*60,.1,.12)}
+function goHit(){kick(1,220);hiss(1.1,.38,700);beep(1040,.5,.2);beep(1560,.35,.1)}
+function heartbeat(sec){kick(.5,150);setTimeout(()=>kick(.32,130),150);beep(380+(5-sec)*110,.08,.1)}   // последние 5 секунд раунда: сердцебиение
 for(const ev of['pointerdown','keydown'])document.addEventListener(ev,()=>{actx();if(G&&G.mT===2)G.mT=0});
+setInterval(()=>$('#snd').classList.toggle('hidden',muted||scr==='game'||!!(AC_&&AC_.state==='running')),400);   // подсказка, пока звук не разрешён браузером
 let netH=null,lastAway=false,Rm=null,id=null,host=false,cfg={max:6,req:false},scr='menu',tab='p',G=null,ep=0,seen=false,missT=0,cdT0=0,lastPh='',timers=[],fin=0,lastLoser='';
 const INTRO=5000,PLAY=19050;          // PLAY = момент стона в песне (19.05 с); то же число в server.js
 const show=n=>{scr=n;for(const s of['menu','create','lobby','game'])$('#'+s).classList.toggle('hidden',s!==n)};
@@ -123,7 +136,7 @@ function boot(){let i=location.hash.slice(1),auto=0;
 function connectRoom(){return new Promise((resolve,reject)=>{
  const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host);
  let me=null,srv=[],mine={},list=[],subs=[],queued=0,joinCb=null,ka=0;
- const own=p=>{const o={...mine};for(const k of['clicks','done','dq','ph','loser','loserNick','ro']){if(k in p)o[k]=p[k];else delete o[k]}return o};   // клики, фазы и итог задаёт только сервер
+ const own=p=>{const o={...mine};for(const k of['clicks','done','dq','ph','loser','loserNick','ro','titan']){if(k in p)o[k]=p[k];else delete o[k]}return o};   // клики, фазы и итог задаёт только сервер
  const rebuild=()=>{list=srv.map(([peer,p])=>({peer,presence:peer===me?own(p):p,isMe:peer===me,sameTab:peer===me}))};
  const notify=()=>{if(queued)return;queued=1;setTimeout(()=>{queued=0;subs.forEach(f=>f())},0)};
  const send=o=>ws.readyState===1&&ws.send(JSON.stringify(o));
@@ -135,18 +148,20 @@ function connectRoom(){return new Promise((resolve,reject)=>{
   click:d=>send({t:'click',...d}),
   ready:ep=>send({t:'ready',ep}),
   vis:h=>send({t:'vis',h}),
+  closing:()=>send({t:'closing'}),
   leave:()=>{clearInterval(ka);send({t:'bye'});ws.close();return Promise.resolve()},
   close:()=>{send({t:'close'});setTimeout(()=>{clearInterval(ka);ws.close()},300);return Promise.resolve()}};
- ws.onopen=()=>resolve({join:(name,create,auto)=>new Promise((ok,no)=>{joinCb={ok,no,n:0,name,create,auto};send({t:'join',room:name,create:!!create,auto:!!auto,uid})})});
+ ws.onopen=()=>{send({t:'hello',v:4});resolve({join:(name,create,auto)=>new Promise((ok,no)=>{joinCb={ok,no,n:0,name,create,auto};send({t:'join',room:name,create:!!create,auto:!!auto,uid})})})};
  ws.onerror=()=>reject(new Error('ws'));
  ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}
   if(m.t==='err'){if(m.why==='dup'&&joinCb&&joinCb.n<3){joinCb.n++;const c=joinCb;setTimeout(()=>send({t:'join',room:c.name,create:!!c.create,auto:!!c.auto,uid}),1000);return}
   if(joinCb)joinCb.no(new Error(m.why));joinCb=null;return}
+  if(m.t==='old'){try{if(!sessionStorage.getItem('rl')){sessionStorage.setItem('rl','1');location.reload()}}catch(e){}return}   // страница устарела: перезагружаемся
   if(m.t==='go'||m.t==='load'||m.t==='abort'||m.t==='kick'){if(Rm&&Room===Rm&&netH)netH(m);return}
   if(m.t==='closed'){if(Rm&&Room===Rm)end(m.why==='host'?'Создатель вышел из игры, лобби закрыто':m.why==='afk'?'Создатель слишком долго отсутствовал (AFK), лобби закрыто':'Лобби было удалено создателем');return}
   if(m.t!=='peers')return;me=m.me;srv=m.peers;rebuild();
   if(joinCb){const e=srv.find(x=>x[0]===me);mine=e?{...e[1]}:{};rebuild();joinCb.ok(Room);joinCb=null;ka=setInterval(()=>send({t:'ping'}),20000)}notify()};
- ws.onclose=()=>{clearInterval(ka);if(Rm&&Room===Rm)end('Соединение с сервером потеряно')};
+ ws.onclose=()=>{clearInterval(ka);if(Rm&&Room===Rm)lost()};
 })}
 async function enter(i,h,c,auto){
  id=i;const r=await connectRoom().catch(()=>null);if(!r){id=null;modal('Не удалось подключиться к серверу');return show('menu')}
@@ -157,12 +172,26 @@ async function enter(i,h,c,auto){
  lastAway=false;reportAway();st.set('cur',i);if(auto)history.replaceState(null,'',location.pathname+location.search+'#'+i);
  show('lobby');render();
 }
-function leave(keepHash){stopMusic();st.set('cur','');if(Rm){const r=Rm;if(host&&id)try{localStorage.removeItem('h_'+id)}catch(e){}host?r.close():r.leave()}
+function leave(keepHash){stopMusic();st.set('cur','');needRecon=0;lostAt=0;if(Rm){const r=Rm;if(host&&id)try{localStorage.removeItem('h_'+id)}catch(e){}host?r.close():r.leave()}
  Rm=null;id=null;G=null;timers.forEach(clearTimeout);timers=[];clearTimeout(missT);missT=0;if(!keepHash)history.replaceState(null,'',location.pathname+location.search);show('menu')}
 // ушёл со вкладки или из браузера: сервер кикнет за AFK через 2 минуты
 const away=()=>document.hidden||!document.hasFocus();
 function reportAway(){const a=away();if(Rm&&a!==lastAway){lastAway=a;Rm.vis(a?1:0)}}
 for(const ev of['visibilitychange','blur','focus','pageshow'])addEventListener(ev,reportAway);
+// Связь оборвалась. Ушёл из браузера (телефон усыпил страницу): молча ждём; вернулся: переподключаем на то же место (сервер держит его до 2 минут).
+// Оборвалось при открытой вкладке: пробуем сразу. Если место уже потеряно, выходим в меню.
+let needRecon=0,reconning=0,lostAt=0;
+function lost(){if(!id)return;lostAt=lostAt||Date.now();if(away()){needRecon=1;return}toast('Связь потеряна, переподключаемся…');reconnect()}
+async function reconnect(){
+ if(reconning||!id)return;reconning=1;needRecon=0;
+ for(let n=0;n<6&&id;n++){
+  try{const r=await connectRoom(),nr=await r.join('l'+id,false,true);Rm=nr;nr.onPeers(tick);reconning=0;lostAt=0;lastAway=false;reportAway();toast('Связь восстановлена');tick();return}
+  catch(e){if(e.message==='noresume'||e.message==='gone'||e.message==='full')break;await new Promise(r=>setTimeout(r,1200))}
+ }
+ reconning=0;if(!id)return;const long=lostAt&&Date.now()-lostAt>15000;lostAt=0;
+ end(long?'Вас не было слишком долго (больше 2 минут), поэтому вы вышли из лобби':'Соединение с сервером потеряно')}
+for(const ev of['visibilitychange','focus','pageshow'])addEventListener(ev,()=>{if(needRecon&&!away())reconnect()});
+addEventListener('pagehide',e=>{if(!e.persisted&&Rm)Rm.closing()});   // вкладку закрывают: сервер держит место только 10 секунд
 const modal=m=>{$('#mdt').textContent=m;$('#md').classList.remove('hidden')};
 function end(m){leave();modal(m)}
 
@@ -188,7 +217,7 @@ function phase(H,ps){
  const inL=members(H,ps).some(m=>m.isMe);
  if(H.ph==='cd')cdT0=performance.now();
  if(H.ph==='game'&&inL&&prev)startGame(H,ps);
- if(H.ph==='res'&&G){G.res=performance.now();G.nat=G.res-G.t0>=INTRO+PLAY-150;G.loser=H.loser;lastLoser=H.loserNick}
+ if(H.ph==='res'&&G){G.res=performance.now();G.nat=G.res-G.t0>=INTRO+PLAY-150;G.loser=H.loser;G.titan=!!H.titan;lastLoser=H.loserNick}
  if(H.ph==='lobby'&&prev){G=null;stopMusic();show('lobby');Rm.presence({clicks:0,done:null});if(lastLoser)toast('Печенье съел: '+lastLoser)}}
 
 // ---- лобби ----
@@ -201,7 +230,7 @@ function render(){
  if(H.ph==='cd'){const n=Math.max(1,Math.ceil(3-(performance.now()-cdT0)/1000));h+=`<div class="ov"><div id="cdnum">${n}</div></div>`}
  if(!host&&me&&H.rej.includes(me.peer)){L.innerHTML=h+'<div class="card"><h2>Вход закрыт</h2><p>Хост отклонил заявку или лобби заполнено.</p><div class="btns"><button data-a="leave">В меню</button></div></div>';return}
  h+=`<div class="card"><h2>Лобби${host?' (ты хост)':''}</h2><div class="mut">Ты: <b>${esc(nick)}</b> · игроков ${mem.length}/${H.max}${H.req?' · по заявкам':''}</div>`;
- if(!inL&&!host)h+='<p>Ждём подтверждения хоста…</p>';else if(!host)h+=`<p class="mut">${H.ph==='lobby'?'Ждём, пока хост нажмёт «Старт»…':'Игра запускается…'}</p>`;
+ if(!inL&&!host)h+='<p>Ждём подтверждения хоста…</p>';else if(!host)h+=`<p class="mut">${H.ph==='lobby'?'Ждём, пока хост нажмёт «Старт»…':'Идёт раунд, присоединишься к следующему…'}</p>`;
  if(host&&H.req)h+=`<div class="tabs"><button class="${tab==='p'?'':'sec'}" data-a="tab" data-p="p">Игроки</button><button class="${tab==='r'?'':'sec'}" data-a="tab" data-p="r">Заявки (${pend.length})</button></div>`;
  h+='<div class="list">';
  if(host&&H.req&&tab==='r')h+=pend.map(p=>`<div class="row"><span>${esc(p.presence.nick)}</span><span><button data-a="acc" data-p="${esc(p.peer)}">Принять</button> <button class="sec" data-a="rej" data-p="${esc(p.peer)}">Отклонить</button></span></div>`).join('')||'<p class="mut">Заявок нет</p>';
@@ -231,7 +260,7 @@ function loop(){if(!G||scr!=='game')return;try{frame()}catch(e){}requestAnimatio
 netH=m=>{
  if(m.t==='go'){if(G&&G.ep===m.ep){G.wait=false;G.t0=performance.now();G.bp=null;G.gb=0}}             // все загрузились: общий старт отсчёта
  else if(m.t==='load'){const ps=peers(),hp=hostP(ps);if(G)Rm.ready(G.ep);else if(hp&&hp.presence.ph==='game'&&members(hp.presence,ps).some(x=>x.isMe))startGame(hp.presence,ps)}   // сервер просит загрузить заново
- else if(m.t==='abort'){G=null;stopMusic();show('lobby');toast('Не удалось загрузить игру, попробуйте ещё раз')}
+ else if(m.t==='abort'){G=null;stopMusic();show('lobby');toast('Не удалось загрузить игру у всех (готовы '+(m.ready||0)+' из '+(m.need||0)+'). Попробуйте ещё раз')}
  else if(m.t==='kick')end('Вы отключены за бездействие (AFK): вас не было на вкладке больше 2 минут')};
 const FINE=(()=>{let a=performance.now(),m=1e9;for(let i=0;i<30000;i++){const b=performance.now();if(b>a){m=Math.min(m,b-a);a=b}}return m<=2})();
 function click(ts){if(!G||!G.play||G.dq)return;G.clicks=Math.min(G.clicks+1,G.tgt);G.shake=1;G.lastClick=performance.now();G.pops.push({t:G.lastClick,x:(Math.random()-.5)*130});
@@ -260,12 +289,13 @@ function frame(){
  let g=cx.createLinearGradient(0,0,0,hz);g.addColorStop(0,'#ffcf9e');g.addColorStop(1,'#ffe9cf');cx.fillStyle=g;cx.fillRect(-20,-20,W+40,hz+20);
  g=cx.createLinearGradient(0,hz,0,Hh);g.addColorStop(0,'#8a5a3c');g.addColorStop(1,'#4a2b1b');cx.fillStyle=g;cx.fillRect(-20,hz,W+40,Hh);
  g=cx.createRadialGradient(W/2,hz+Hh*.16,10,W/2,hz+Hh*.16,W*.55);g.addColorStop(0,'#ffd9a540');g.addColorStop(1,'#0000');cx.fillStyle=g;cx.fillRect(0,hz,W,Hh);   // пятно света под печеньем
- const li=G.res?mem.findIndex(m=>m.peer===G.loser):-1,tt=G.res?(now-G.res)/1000:0,te=li>=0?ease((tt-2)/1.5):0,lme=li===k,lth=(li-k)*2*Math.PI/n,
+ const rt=G.res?(now-G.res)/1000:0,li=G.res?mem.findIndex(m=>m.peer===G.loser):-1,tt=rt-(G.titan?2.2:0),te=li>=0?ease((tt-2)/1.5):0,lme=li===k,lth=(li-k)*2*Math.PI/n,
   cz=(lme?camZ+1:-Rr*Math.cos(lth))*te,cxw=(lme?0:Rr*Math.sin(lth))*te,ch=.55+((lme?1.25:1.55)-.55)*te;
+ if(G.titan&&G.res){if(!G.tsnd){G.tsnd=1;kick(1,120);setTimeout(()=>kick(.9,100),380);hiss(1.6,.3,250)}if(rt<1.6)G.shake=Math.max(G.shake,.25+.5*(1-rt/1.6))}   // титаны: гул и дрожь земли
  const items=[{d:cz-camZ-.05*te,x:cxw,c:1}];
  mem.forEach((m,j)=>{if(m.isMe)return;const th=(j-k)*2*Math.PI/n;items.push({d:-Rr*Math.cos(th)-camZ,x:Rr*Math.sin(th),m,j})});
  items.sort((a,b)=>b.d-a.d);
- for(const it of items){if(it.d<.4)continue;const s=f/it.d,sx=W/2+f*it.x/it.d;
+ for(const it of items){if(it.d<.4)continue;let s=f/it.d;const sx=W/2+f*it.x/it.d;
   if(it.c){const lv=G.res?Math.min(5,Math.max(0,Math.floor((tt-3.8)/.9)+1)):0,c2=G.ckc.getContext('2d');
    if(!G.ckI&&IMG.complete){c2.drawImage(IMG,0,0,256,256);G.ckI=1}
    while(G.lv<lv){c2.globalCompositeOperation='destination-out';const b=[[.9,.2],[.15,.8],[.85,.85],[.2,.2],[.5,.5]][G.lv];c2.beginPath();c2.arc(b[0]*256,b[1]*256,G.lv>3?220:85,0,7);c2.fill();c2.globalCompositeOperation='source-over';G.lv++;G.bite=1;if(lme)G.shake=.9}
@@ -273,7 +303,11 @@ function frame(){
    if(G.bite){G.bite=0;for(let q=0;q<18;q++)G.parts.push({x:sx+(Math.random()-.5)*sz*.5,y:cy+(Math.random()-.5)*sz*.4,vx:(Math.random()-.5)*5,vy:-Math.random()*5-1,g:.25,r:3+Math.random()*4,c:['#a8623a','#7a3d1f','#d58a55'][R(3)],t:now,life:900})}   // крошки от укуса
    if(te<.3){cx.fillStyle='#0004';cx.beginPath();cx.ellipse(sx,hz+f*camH/it.d,sz*.45,sz*.1,0,0,7);cx.fill()}
    const pl=1+.1*G.pulse,fl=Math.sin(now/650)*.02*s*(1-te),rot=Math.sin(now/900)*.05*(1-te)+G.pulse*.07*Math.sin(now/38);
-   if(G.ckI&&G.lv<5){cx.save();cx.translate(sx,cy+fl);cx.rotate(rot);cx.scale(pl,pl);cx.drawImage(G.ckc,-sz/2,-sz/2,sz,sz);cx.restore()}continue}
+   let ci=G.ckc;const wh=G.titan?ease((rt-.8)/3.2):0;
+   if(wh>0&&G.ckI){const wc=G.ckw||(G.ckw=Object.assign(document.createElement('canvas'),{width:256,height:256})),w2=wc.getContext('2d');w2.globalCompositeOperation='source-over';w2.clearRect(0,0,256,256);w2.drawImage(G.ckc,0,0);
+    w2.globalCompositeOperation='source-atop';w2.fillStyle=`rgba(252,253,255,${wh})`;w2.fillRect(0,0,256,256);ci=wc}   // печенье белеет от молока
+   if(G.ckI&&G.lv<5){cx.save();cx.translate(sx,cy+fl);cx.rotate(rot);cx.scale(pl,pl);cx.drawImage(ci,-sz/2,-sz/2,sz,sz);cx.restore()}continue}
+  if(G.titan&&G.res&&it.m.peer!==G.loser)s*=1+1.5*ease(rt/1.3);   // титаны: победители вырастают (проигравший остаётся прежним)
   const m=it.m,col=`hsl(${it.j*47%360} 65% 55%)`,a=Math.max(0,1-(now-(G.arm[m.peer]||-1e4))/260),ph=now/520+it.j*1.9;
   const win=G.res&&m.peer!==G.loser&&tt>3.6&&tt<7.6,jump=win?Math.abs(Math.sin((tt-3.6)*7+it.j))*.2*s:0;     // победители подпрыгивают
   const fy0=hz+f*camH/it.d,fy=fy0-jump+Math.sin(ph)*.012*s,lean=a*.05*s,bl=((now/1000+it.j*1.3)%3.4)<.14;     // дыхание, наклон при клике, моргание
@@ -290,9 +324,9 @@ function frame(){
   cx.fillStyle='#7a2c2c';cx.beginPath();cx.ellipse(hxx,fy-1.62*s+hb,.04*s,(eat?.02+Math.abs(Math.sin(now/90))*.04:win?.04:.012)*s,0,0,7);cx.fill();
   const nf=Math.max(11,.13*s);cx.font=`700 ${nf}px system-ui`;cx.textAlign='center';const tw=cx.measureText(m.nick).width;
   cx.fillStyle='#0006';rr(sx-tw/2-6,fy-1.92*s-nf*.95,tw+12,nf*1.4,nf*.5);cx.fillStyle='#fff';cx.fillText(m.nick,sx,fy-1.92*s)}
- if(G.res&&now-G.res<2000){const t=(now-G.res)/1000;cx.fillStyle='#fff';
+ if(G.res&&now-G.res<(G.titan?4200:2000)){const t=(now-G.res)/1000,TT=G.titan?1:0,cnt=TT?44:16,rad=TT?2.4:1;cx.fillStyle='#fff';   // у титанов молочная река втрое гуще
   for(const m of mem){if(m.peer===G.loser)continue;const h=m.isMe?[W*.58,Hh*1.03]:G.hand[m.peer];if(!h)continue;
-   for(let i=0;i<16;i++){const u=(t*1.2+i/16)%1;cx.globalAlpha=1-.4*u;dot(h[0]+(G.ck[0]-h[0])*u,h[1]+(G.ck[1]-h[1])*u-Math.sin(Math.PI*u)*Hh*.12,3+3*(1-u))}}cx.globalAlpha=1}
+   for(let i=0;i<cnt;i++){const u=(t*(TT?1.5:1.2)+i/cnt)%1;cx.globalAlpha=1-.4*u;dot(h[0]+(G.ck[0]-h[0])*u+Math.sin(i*12.9+t*9)*26*TT*(1-u*.5),h[1]+(G.ck[1]-h[1])*u-Math.sin(Math.PI*u)*Hh*(TT?.2:.12),(3+3*(1-u))*rad)}}cx.globalAlpha=1}
  if(G.res&&!G.conf&&tt>3.6&&G.loser!==G.peer){G.conf=1;for(let q=0;q<80;q++)G.parts.push({x:R(W),y:-10-R(120),vx:(Math.random()-.5)*3,vy:Math.random()*2+1,g:.05,r:4+R(4),sq:1,c:`hsl(${R(360)} 85% 60%)`,t:now,life:2800})}   // конфетти для победителей
  if(G.parts.length){const dt=Math.min(40,now-(G.pt||now))/16;G.pt=now;G.parts=G.parts.filter(p=>now-p.t<p.life);
   for(const p of G.parts){p.vy+=p.g*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.rot=(p.rot||0)+.2;cx.globalAlpha=Math.max(0,1-(now-p.t)/p.life);cx.fillStyle=p.c;
@@ -300,23 +334,24 @@ function frame(){
  if(G.pops.length){G.pops=G.pops.filter(p=>now-p.t<700);cx.font='900 30px system-ui';cx.textAlign='center';
   for(const p of G.pops){const u=(now-p.t)/700;cx.globalAlpha=1-u;cx.fillStyle='#ffe08a';cx.fillText('+1',W/2+p.x,Hh-215-ease(u)*100)}cx.globalAlpha=1}   // «+1» над кнопкой
  cx.restore();
- if(L5>0){const sec=Math.ceil((INTRO+PLAY-el)/1000),fr=((INTRO+PLAY-el)%1000)/1000,sc=1+.8*(1-ease(1-fr));
+ if(G.titan&&rt<2){cx.save();cx.globalAlpha=Math.min(1,(2-rt)*1.5);cx.font='900 '+Math.min(W*.2,110)+'px system-ui';cx.textAlign='center';cx.lineWidth=10;cx.strokeStyle='#3a0a0a';cx.fillStyle='#ffe08a';cx.strokeText('ТИТАНЫ!',W/2,Hh*.36);cx.fillText('ТИТАНЫ!',W/2,Hh*.36);cx.restore()}
+ if(L5>0){const sec=Math.ceil((INTRO+PLAY-el)/1000);if(G.l5!==sec){G.l5=sec;heartbeat(sec)}const fr=((INTRO+PLAY-el)%1000)/1000,sc=1+.8*(1-ease(1-fr));
   const vg=cx.createRadialGradient(W/2,Hh/2,Math.min(W,Hh)*.3,W/2,Hh/2,Math.max(W,Hh)*.75);vg.addColorStop(0,'#f000');vg.addColorStop(1,`rgba(255,30,30,${.25+.35*L5*(1-fr)})`);cx.fillStyle=vg;cx.fillRect(0,0,W,Hh);
   cx.save();cx.translate(W/2,Hh*.34);cx.scale(sc,sc);cx.globalAlpha=.55+.45*fr;cx.textBaseline='middle';cx.textAlign='center';cx.font=`900 ${Math.min(W*.42,300)}px system-ui`;
   cx.lineWidth=14;cx.strokeStyle='#3a0a0a';cx.fillStyle=sec<=2?'#ff4a3a':'#ffd25e';cx.strokeText(sec,0,0);cx.fillText(sec,0,0);cx.restore()}
  if(G.wait){cx.fillStyle='#0007';cx.fillRect(0,0,W,Hh);cx.fillStyle='#fff';cx.font='800 26px system-ui';cx.textAlign='center';cx.fillText('Ждём всех игроков'+'.'.repeat(1+Math.floor(now/400)%3),W/2,Hh*.4)}
  else if(el<INTRO){const left=INTRO-el,fr=(left%1000)/1000,sc=1+.9*(1-ease(1-fr)),nn=Math.ceil(left/1000);
-  if(G.bp!==nn){G.bp=nn;beep(nn===1?760:520,.18)}                                  // звук отсчёта: пик на каждую секунду
+  if(G.bp!==nn){G.bp=nn;introTick(nn)}                                  // звук отсчёта: пик на каждую секунду
   cx.save();cx.translate(W/2,Hh*.4);cx.strokeStyle='#ffd25e';cx.lineWidth=6;cx.globalAlpha=fr*.8;cx.beginPath();cx.arc(0,0,70+(1-fr)*170,0,7);cx.stroke();
   cx.scale(sc,sc);cx.globalAlpha=Math.min(1,fr*3+.2);cx.font='900 120px system-ui';cx.textAlign='center';cx.lineWidth=8;cx.strokeStyle='#5a2a14';cx.fillStyle='#fff';cx.strokeText(nn,0,40);cx.fillText(nn,0,40);cx.restore()}
- else if(el<INTRO+800){if(!G.gb){G.gb=1;beep(1040,.5,.28);beep(1560,.35,.12)}const u=(el-INTRO)/800;       // длинный высокий сигнал на старте
+ else if(el<INTRO+800){if(!G.gb){G.gb=1;goHit()}const u=(el-INTRO)/800;       // длинный высокий сигнал на старте
   cx.save();cx.globalAlpha=Math.max(0,.55*(1-u*3));cx.fillStyle='#fff';cx.fillRect(0,0,W,Hh);cx.restore();
   cx.save();cx.translate(W/2,Hh*.4);const k2=1+.5*(1-ease(u*2));cx.scale(k2,k2);cx.globalAlpha=1-Math.max(0,u-.6)/.4;cx.fillStyle='#fff';cx.strokeStyle='#5a2a14';cx.lineWidth=8;cx.font='900 64px system-ui';cx.textAlign='center';cx.strokeText('КЛИКАЙ!',0,0);cx.fillText('КЛИКАЙ!',0,0);cx.restore()}
  const rem=Math.max(0,INTRO+PLAY-el)/1000;$('#hud').classList.toggle('res',!!G.res);
  $('#tm').textContent=G.wait?'Загрузка…':el<INTRO?'Приготовься!':(L5>0?'':rem.toFixed(1));
  $('#cn').textContent=`${G.clicks} / ${G.tgt}`;$('#pr i').style.width=Math.min(100,G.clicks/G.tgt*100)+'%';
  $('#clk').style.visibility=G.play?'visible':'hidden';
- if(G.res)$('#msg').textContent=G.loser===G.peer?'Ты проиграл — ешь печенье! 🍪':'Победа! Печенье съедает '+(mem.find(m=>m.peer===G.loser)||{nick:'…'}).nick;
+ if(G.res&&G.titan&&rt<3.6)$('#msg').textContent='💪 Победители стали титанами и заливают печенье молоком!';else if(G.res)$('#msg').textContent=G.loser===G.peer?'Ты проиграл — ешь печенье! 🍪':'Победа! Печенье съедает '+(mem.find(m=>m.peer===G.loser)||{nick:'…'}).nick;
  else if(G.dq)$('#msg').textContent='🚫 Античит: обнаружен автокликер. Для тебя раунд закончен';else if(G.done!=null)$('#msg').textContent='Цель выполнена! Ждём остальных…';
  const mt=$('#msg').textContent;if(G.mp!==mt){G.mp=mt;const e=$('#msg');e.classList.remove('pop');void e.offsetWidth;e.classList.add('pop')}   // текст итога «выпрыгивает»
  if(G.res&&!G.board){G.board=1;const md=['🥇','🥈','🥉'];
